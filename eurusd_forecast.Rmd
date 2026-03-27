@@ -1,0 +1,1890 @@
+---
+title: "EUR/USD Multi-Horizon Forecast"
+author: "Andele Abraham"
+date: "`r format(Sys.Date())`"
+output:
+  html_document:
+    toc: true
+    toc_depth: 2
+    theme: flatly
+params:
+  symbol: "EURUSD=X"
+  dxy_symbol: "DX-Y.NYB"
+  lookback_days: 730
+  session_timezone: "UTC"
+  intraday_csv_path: !r NA_character_
+  use_intraday_session_data: false
+  monte_carlo_paths: 2000
+  use_dxy_context: true
+  push_forecast_api: true
+  forecast_push_url: "https://eurusdzones.mirareqda.com/api/forecasts/push"
+  forecast_push_token: !r NA_character_
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(
+  echo = FALSE,
+  warning = FALSE,
+  message = FALSE,
+  fig.width = 10,
+  fig.height = 5.5
+)
+```
+
+# Overview
+
+This report forecasts **EUR/USD** across **daily**, **weekly**, and **monthly** horizons using Yahoo Finance OHLC data by default. When an intraday CSV is supplied, the report also produces **session-level daily outlooks** for the **Asian**, **London**, and **New York** sessions and calculates **VWAP** where a usable volume field exists.
+
+The forecast style favors:
+
+- directional bias,
+- expected range,
+- nearby support and resistance,
+- indicator context from RSI,
+- DXY context for broad USD pressure,
+- session commentary when intraday data is available.
+
+```{r libraries}
+required_packages <- c(
+  "quantmod",
+  "xts",
+  "zoo",
+  "TTR",
+  "tibble",
+  "dplyr",
+  "tidyr",
+  "lubridate",
+  "ggplot2",
+  "readr",
+  "digest",
+  "jsonlite",
+  "scales",
+  "knitr"
+)
+
+missing_packages <- required_packages[!vapply(required_packages, requireNamespace, logical(1), quietly = TRUE)]
+
+if (length(missing_packages) > 0) {
+  stop(
+    paste(
+      "Please install the missing packages before knitting:",
+      paste(missing_packages, collapse = ", ")
+    )
+  )
+}
+
+invisible(lapply(required_packages, library, character.only = TRUE))
+```
+
+```{r helpers}
+safe_numeric <- function(x) {
+  suppressWarnings(as.numeric(x))
+}
+
+fmt_price <- function(x, digits = 5) {
+  ifelse(is.na(x), "N/A", formatC(x, format = "f", digits = digits))
+}
+
+fmt_pct <- function(x, digits = 2) {
+  ifelse(is.na(x), "N/A", paste0(formatC(x * 100, format = "f", digits = digits), "%"))
+}
+
+classify_bias <- function(score, threshold = 0.0015) {
+  if (is.na(score)) {
+    return("Neutral")
+  }
+
+  if (score > threshold) {
+    return("Bullish")
+  }
+
+  if (score < -threshold) {
+    return("Bearish")
+  }
+
+  "Neutral"
+}
+
+latest_non_na <- function(x) {
+  values <- x[!is.na(x)]
+  if (length(values) == 0) {
+    return(NA_real_)
+  }
+  as.numeric(tail(values, 1))
+}
+
+coalesce_columns <- function(df, candidates) {
+  matches <- names(df)[tolower(names(df)) %in% tolower(candidates)]
+  if (length(matches) == 0) {
+    return(NULL)
+  }
+  matches[[1]]
+}
+
+normalize_intraday_columns <- function(df) {
+  timestamp_col <- coalesce_columns(df, c("time", "timestamp", "datetime", "date"))
+  open_col <- coalesce_columns(df, c("open", "o"))
+  high_col <- coalesce_columns(df, c("high", "h"))
+  low_col <- coalesce_columns(df, c("low", "l"))
+  close_col <- coalesce_columns(df, c("close", "c"))
+  volume_col <- coalesce_columns(df, c("volume", "tick_volume", "real_volume", "vol"))
+
+  required_cols <- c(timestamp_col, open_col, high_col, low_col, close_col)
+  if (any(vapply(required_cols, is.null, logical(1)))) {
+    stop("Intraday CSV must contain timestamp/date, open, high, low, and close columns.")
+  }
+
+  out <- tibble::tibble(
+    timestamp = suppressWarnings(lubridate::ymd_hms(df[[timestamp_col]], tz = params$session_timezone, quiet = TRUE)),
+    open = safe_numeric(df[[open_col]]),
+    high = safe_numeric(df[[high_col]]),
+    low = safe_numeric(df[[low_col]]),
+    close = safe_numeric(df[[close_col]])
+  )
+
+  if (all(is.na(out$timestamp))) {
+    out$timestamp <- suppressWarnings(lubridate::ymd_hm(df[[timestamp_col]], tz = params$session_timezone, quiet = TRUE))
+  }
+  if (all(is.na(out$timestamp))) {
+    out$timestamp <- suppressWarnings(as.POSIXct(df[[timestamp_col]], tz = params$session_timezone))
+  }
+
+  if (!is.null(volume_col)) {
+    out$volume <- safe_numeric(df[[volume_col]])
+  } else {
+    out$volume <- NA_real_
+  }
+
+  out |>
+    dplyr::filter(!is.na(timestamp), !is.na(open), !is.na(high), !is.na(low), !is.na(close)) |>
+    dplyr::arrange(timestamp)
+}
+
+aggregate_ohlc <- function(df, period = c("weekly", "monthly")) {
+  period <- match.arg(period)
+
+  if (period == "weekly") {
+    grouped <- df |>
+      dplyr::mutate(period_date = lubridate::floor_date(date, unit = "week", week_start = 1)) |>
+      dplyr::group_by(period_date) |>
+      dplyr::summarise(
+        date = max(date, na.rm = TRUE),
+        open = dplyr::first(open),
+        high = max(high, na.rm = TRUE),
+        low = min(low, na.rm = TRUE),
+        close = dplyr::last(close),
+        .groups = "drop"
+      )
+  } else {
+    grouped <- df |>
+      dplyr::mutate(period_date = lubridate::floor_date(date, unit = "month")) |>
+      dplyr::group_by(period_date) |>
+      dplyr::summarise(
+        date = max(date, na.rm = TRUE),
+        open = dplyr::first(open),
+        high = max(high, na.rm = TRUE),
+        low = min(low, na.rm = TRUE),
+        close = dplyr::last(close),
+        .groups = "drop"
+      )
+  }
+
+  grouped |>
+    dplyr::arrange(date) |>
+    dplyr::select(date, open, high, low, close)
+}
+
+compute_levels <- function(df) {
+  recent_window <- min(10, nrow(df))
+  list(
+    support = min(tail(df$low, recent_window), na.rm = TRUE),
+    resistance = max(tail(df$high, recent_window), na.rm = TRUE)
+  )
+}
+
+compute_horizon_features <- function(df) {
+  df |>
+    dplyr::arrange(date) |>
+    dplyr::mutate(
+      return_1 = close / dplyr::lag(close) - 1,
+      range = high - low,
+      atr_14 = TTR::ATR(cbind(high, low, close), n = 14)[, "atr"],
+      rsi_14 = TTR::RSI(close, n = 14),
+      sma_5 = TTR::SMA(close, n = 5),
+      sma_20 = TTR::SMA(close, n = 20),
+      momentum_5 = close / dplyr::lag(close, 5) - 1
+    )
+}
+
+download_yahoo_ohlc <- function(symbol, start_date) {
+  raw_symbol <- tryCatch(
+    quantmod::getSymbols(
+      Symbols = symbol,
+      src = "yahoo",
+      from = start_date,
+      auto.assign = FALSE
+    ),
+    error = function(e) {
+      stop(paste("Unable to download Yahoo Finance data for", symbol, "-", e$message))
+    }
+  )
+
+  raw_symbol <- raw_symbol[, 1:4]
+  colnames(raw_symbol) <- c("open", "high", "low", "close")
+
+  tibble::tibble(
+    date = as.Date(zoo::index(raw_symbol)),
+    open = as.numeric(quantmod::Op(raw_symbol)),
+    high = as.numeric(quantmod::Hi(raw_symbol)),
+    low = as.numeric(quantmod::Lo(raw_symbol)),
+    close = as.numeric(quantmod::Cl(raw_symbol))
+  ) |>
+    dplyr::filter(!is.na(close))
+}
+
+build_dxy_context <- function(dxy_df, horizon_name) {
+  features <- compute_horizon_features(dxy_df)
+  latest <- tail(features, 1)
+
+  dxy_ret <- latest$return_1
+  dxy_momentum <- latest$momentum_5
+  dxy_rsi <- latest$rsi_14
+
+  pressure_score <- mean(c(dxy_ret, dxy_momentum / 5), na.rm = TRUE)
+  if (!is.finite(pressure_score)) {
+    pressure_score <- 0
+  }
+
+  rsi_component <- dplyr::case_when(
+    is.na(dxy_rsi) ~ 0,
+    dxy_rsi >= 60 ~ 0.0007,
+    dxy_rsi <= 40 ~ -0.0007,
+    TRUE ~ 0
+  )
+
+  usd_pressure <- pressure_score + rsi_component
+  eurusd_adjustment <- -usd_pressure * 0.55
+
+  tibble::tibble(
+    horizon = horizon_name,
+    dxy_last_close = latest$close,
+    dxy_rsi = dxy_rsi,
+    dxy_return = dxy_ret,
+    dxy_pressure = usd_pressure,
+    eurusd_adjustment = eurusd_adjustment,
+    dxy_bias = classify_bias(usd_pressure, threshold = 0.0010),
+    eurusd_effect = classify_bias(eurusd_adjustment, threshold = 0.0008)
+  )
+}
+
+run_monte_carlo <- function(df, horizon_name, steps_ahead = 1, n_sims = params$monte_carlo_paths) {
+  features <- compute_horizon_features(df)
+  latest <- tail(features, 1)
+
+  returns <- stats::na.omit(features$return_1)
+  returns <- as.numeric(returns)
+  returns <- returns[is.finite(returns)]
+
+  if (length(returns) < 20) {
+    return(
+      list(
+        summary = tibble::tibble(
+          horizon = horizon_name,
+          simulations = n_sims,
+          bullish_probability = NA_real_,
+          bearish_probability = NA_real_,
+          median_close = NA_real_,
+          p10_close = NA_real_,
+          p90_close = NA_real_,
+          simulated_move_sd = NA_real_
+        ),
+        paths = NULL
+      )
+    )
+  }
+
+  current_close <- latest$close
+  drift <- mean(tail(returns, min(60, length(returns))), na.rm = TRUE)
+  sigma <- stats::sd(tail(returns, min(60, length(returns))), na.rm = TRUE)
+
+  if (!is.finite(sigma) || is.na(sigma) || sigma == 0) {
+    sigma <- stats::sd(returns, na.rm = TRUE)
+  }
+  if (!is.finite(sigma) || is.na(sigma) || sigma == 0) {
+    sigma <- 0.0025
+  }
+
+  sim_matrix <- matrix(NA_real_, nrow = steps_ahead + 1, ncol = n_sims)
+  sim_matrix[1, ] <- current_close
+
+  for (step in seq_len(steps_ahead)) {
+    shock <- stats::rnorm(n_sims, mean = drift, sd = sigma)
+    sim_matrix[step + 1, ] <- sim_matrix[step, ] * exp(shock)
+  }
+
+  terminal_prices <- sim_matrix[steps_ahead + 1, ]
+  terminal_returns <- terminal_prices / current_close - 1
+
+  summary <- tibble::tibble(
+    horizon = horizon_name,
+    simulations = n_sims,
+    bullish_probability = mean(terminal_prices > current_close, na.rm = TRUE),
+    bearish_probability = mean(terminal_prices < current_close, na.rm = TRUE),
+    median_close = stats::median(terminal_prices, na.rm = TRUE),
+    p10_close = as.numeric(stats::quantile(terminal_prices, probs = 0.10, na.rm = TRUE)),
+    p90_close = as.numeric(stats::quantile(terminal_prices, probs = 0.90, na.rm = TRUE)),
+    simulated_move_sd = stats::sd(terminal_returns, na.rm = TRUE)
+  )
+
+  sampled_cols <- unique(round(seq(1, n_sims, length.out = min(100, n_sims))))
+  path_df <- expand.grid(
+    step = 0:steps_ahead,
+    sim_id = seq_along(sampled_cols)
+  )
+  path_df$price <- as.vector(sim_matrix[, sampled_cols])
+  path_df$horizon <- horizon_name
+
+  list(summary = summary, paths = path_df)
+}
+
+run_refined_monte_carlo <- function(daily_df, horizon_name, horizon_days = 1, n_sims = params$monte_carlo_paths) {
+  ordered_df <- daily_df |>
+    dplyr::arrange(date)
+
+  daily_returns <- ordered_df |>
+    dplyr::mutate(return_1 = close / dplyr::lag(close) - 1) |>
+    dplyr::pull(return_1)
+
+  daily_returns <- as.numeric(stats::na.omit(daily_returns))
+  daily_returns <- daily_returns[is.finite(daily_returns)]
+
+  if (length(daily_returns) < max(40, horizon_days + 5)) {
+    return(
+      list(
+        summary = tibble::tibble(
+          horizon = horizon_name,
+          simulations = n_sims,
+          bullish_probability = NA_real_,
+          bearish_probability = NA_real_,
+          median_close = NA_real_,
+          p10_close = NA_real_,
+          p90_close = NA_real_,
+          simulated_move_sd = NA_real_,
+          horizon_days = horizon_days
+        ),
+        paths = NULL
+      )
+    )
+  }
+
+  current_close <- dplyr::last(ordered_df$close)
+  rolling_compounded <- zoo::rollapply(
+    daily_returns + 1,
+    width = horizon_days,
+    FUN = function(x) prod(x) - 1,
+    by = 1,
+    align = "right"
+  )
+
+  rolling_compounded <- as.numeric(stats::na.omit(rolling_compounded))
+  rolling_compounded <- rolling_compounded[is.finite(rolling_compounded)]
+
+  if (length(rolling_compounded) < 20) {
+    rolling_compounded <- daily_returns
+  }
+
+  sampled_returns <- sample(rolling_compounded, size = n_sims, replace = TRUE)
+  terminal_prices <- current_close * (1 + sampled_returns)
+
+  summary <- tibble::tibble(
+    horizon = horizon_name,
+    simulations = n_sims,
+    bullish_probability = mean(terminal_prices > current_close, na.rm = TRUE),
+    bearish_probability = mean(terminal_prices < current_close, na.rm = TRUE),
+    median_close = stats::median(terminal_prices, na.rm = TRUE),
+    p10_close = as.numeric(stats::quantile(terminal_prices, probs = 0.10, na.rm = TRUE)),
+    p90_close = as.numeric(stats::quantile(terminal_prices, probs = 0.90, na.rm = TRUE)),
+    simulated_move_sd = stats::sd(sampled_returns, na.rm = TRUE),
+    horizon_days = horizon_days
+  )
+
+  sample_idx <- unique(round(seq(1, n_sims, length.out = min(100, n_sims))))
+  sampled_subset <- sampled_returns[sample_idx]
+  path_df <- expand.grid(
+    step = 0:horizon_days,
+    sim_id = seq_along(sample_idx)
+  )
+
+  path_df$price <- unlist(lapply(sampled_subset, function(ret) {
+    current_close * exp(seq(0, log1p(ret), length.out = horizon_days + 1))
+  }))
+  path_df$horizon <- horizon_name
+
+  list(summary = summary, paths = path_df)
+}
+
+run_bootstrap_monte_carlo <- function(daily_df, horizon_name, horizon_days = 1, n_sims = params$monte_carlo_paths) {
+  ordered_df <- daily_df |>
+    dplyr::arrange(date)
+
+  daily_returns <- ordered_df |>
+    dplyr::mutate(return_1 = close / dplyr::lag(close) - 1) |>
+    dplyr::pull(return_1)
+
+  daily_returns <- as.numeric(stats::na.omit(daily_returns))
+  daily_returns <- daily_returns[is.finite(daily_returns)]
+
+  if (length(daily_returns) < max(40, horizon_days + 5)) {
+    return(
+      list(
+        summary = tibble::tibble(
+          horizon = horizon_name,
+          simulations = n_sims,
+          bullish_probability = NA_real_,
+          bearish_probability = NA_real_,
+          median_close = NA_real_,
+          p10_close = NA_real_,
+          p90_close = NA_real_,
+          simulated_move_sd = NA_real_,
+          horizon_days = horizon_days
+        ),
+        paths = NULL
+      )
+    )
+  }
+
+  current_close <- dplyr::last(ordered_df$close)
+  sim_matrix <- matrix(NA_real_, nrow = horizon_days + 1, ncol = n_sims)
+  sim_matrix[1, ] <- current_close
+
+  for (step in seq_len(horizon_days)) {
+    sampled_returns <- sample(daily_returns, size = n_sims, replace = TRUE)
+    sim_matrix[step + 1, ] <- sim_matrix[step, ] * (1 + sampled_returns)
+  }
+
+  terminal_prices <- sim_matrix[horizon_days + 1, ]
+  terminal_returns <- terminal_prices / current_close - 1
+
+  summary <- tibble::tibble(
+    horizon = horizon_name,
+    simulations = n_sims,
+    bullish_probability = mean(terminal_prices > current_close, na.rm = TRUE),
+    bearish_probability = mean(terminal_prices < current_close, na.rm = TRUE),
+    median_close = stats::median(terminal_prices, na.rm = TRUE),
+    p10_close = as.numeric(stats::quantile(terminal_prices, probs = 0.10, na.rm = TRUE)),
+    p90_close = as.numeric(stats::quantile(terminal_prices, probs = 0.90, na.rm = TRUE)),
+    simulated_move_sd = stats::sd(terminal_returns, na.rm = TRUE),
+    horizon_days = horizon_days
+  )
+
+  sampled_cols <- unique(round(seq(1, n_sims, length.out = min(100, n_sims))))
+  path_df <- expand.grid(
+    step = 0:horizon_days,
+    sim_id = seq_along(sampled_cols)
+  )
+  path_df$price <- as.vector(sim_matrix[, sampled_cols])
+  path_df$horizon <- horizon_name
+
+  list(summary = summary, paths = path_df)
+}
+
+run_regime_aware_monte_carlo <- function(daily_df, horizon_name, horizon_days = 1, n_sims = params$monte_carlo_paths) {
+  ordered_df <- compute_horizon_features(daily_df) |>
+    dplyr::arrange(date)
+
+  regime_df <- ordered_df |>
+    dplyr::mutate(
+      regime = dplyr::case_when(
+        is.na(sma_20) | is.na(rsi_14) ~ "neutral",
+        close >= sma_20 & rsi_14 >= 55 ~ "bull",
+        close <= sma_20 & rsi_14 <= 45 ~ "bear",
+        TRUE ~ "neutral"
+      )
+    ) |>
+    dplyr::filter(!is.na(return_1))
+
+  if (nrow(regime_df) < max(60, horizon_days + 10)) {
+    return(
+      list(
+        summary = tibble::tibble(
+          horizon = horizon_name,
+          simulations = n_sims,
+          bullish_probability = NA_real_,
+          bearish_probability = NA_real_,
+          median_close = NA_real_,
+          p10_close = NA_real_,
+          p90_close = NA_real_,
+          simulated_move_sd = NA_real_,
+          horizon_days = horizon_days,
+          active_regime = NA_character_
+        ),
+        paths = NULL
+      )
+    )
+  }
+
+  current_close <- dplyr::last(regime_df$close)
+  active_regime <- dplyr::last(regime_df$regime)
+
+  regime_returns <- regime_df |>
+    dplyr::group_by(regime) |>
+    dplyr::summarise(
+      returns = list(as.numeric(return_1)),
+      .groups = "drop"
+    )
+
+  active_pool <- regime_returns$returns[regime_returns$regime == active_regime][[1]]
+  fallback_pool <- as.numeric(regime_df$return_1)
+
+  active_pool <- active_pool[is.finite(active_pool)]
+  fallback_pool <- fallback_pool[is.finite(fallback_pool)]
+
+  if (length(active_pool) < 15) {
+    active_pool <- fallback_pool
+  }
+
+  sim_matrix <- matrix(NA_real_, nrow = horizon_days + 1, ncol = n_sims)
+  sim_matrix[1, ] <- current_close
+
+  for (step in seq_len(horizon_days)) {
+    sampled_returns <- sample(active_pool, size = n_sims, replace = TRUE)
+    sim_matrix[step + 1, ] <- sim_matrix[step, ] * (1 + sampled_returns)
+  }
+
+  terminal_prices <- sim_matrix[horizon_days + 1, ]
+  terminal_returns <- terminal_prices / current_close - 1
+
+  summary <- tibble::tibble(
+    horizon = horizon_name,
+    simulations = n_sims,
+    bullish_probability = mean(terminal_prices > current_close, na.rm = TRUE),
+    bearish_probability = mean(terminal_prices < current_close, na.rm = TRUE),
+    median_close = stats::median(terminal_prices, na.rm = TRUE),
+    p10_close = as.numeric(stats::quantile(terminal_prices, probs = 0.10, na.rm = TRUE)),
+    p90_close = as.numeric(stats::quantile(terminal_prices, probs = 0.90, na.rm = TRUE)),
+    simulated_move_sd = stats::sd(terminal_returns, na.rm = TRUE),
+    horizon_days = horizon_days,
+    active_regime = active_regime
+  )
+
+  sampled_cols <- unique(round(seq(1, n_sims, length.out = min(100, n_sims))))
+  path_df <- expand.grid(
+    step = 0:horizon_days,
+    sim_id = seq_along(sampled_cols)
+  )
+  path_df$price <- as.vector(sim_matrix[, sampled_cols])
+  path_df$horizon <- horizon_name
+  path_df$regime <- active_regime
+
+  list(summary = summary, paths = path_df)
+}
+
+build_forecast <- function(df, horizon_name, external_adjustment = 0, context_label = "Price-only") {
+  features <- compute_horizon_features(df)
+  latest <- tail(features, 1)
+  levels <- compute_levels(features)
+
+  current_close <- latest$close
+  latest_atr <- latest$atr_14
+  latest_rsi <- latest$rsi_14
+  ret_1 <- latest$return_1
+  momentum_5 <- latest$momentum_5
+  mean_ret <- mean(tail(stats::na.omit(features$return_1), 8), na.rm = TRUE)
+
+  trend_component <- mean(c(ret_1, momentum_5 / 5, mean_ret), na.rm = TRUE)
+  if (!is.finite(trend_component)) {
+    trend_component <- 0
+  }
+
+  rsi_adjustment <- dplyr::case_when(
+    is.na(latest_rsi) ~ 0,
+    latest_rsi >= 65 ~ 0.0006,
+    latest_rsi <= 35 ~ -0.0006,
+    TRUE ~ 0
+  )
+
+  if (!is.finite(external_adjustment) || is.na(external_adjustment)) {
+    external_adjustment <- 0
+  }
+
+  forecast_return <- trend_component - rsi_adjustment + external_adjustment
+  expected_close <- current_close * (1 + forecast_return)
+
+  atr_fallback <- mean(tail(stats::na.omit(features$range), 10), na.rm = TRUE)
+  if (!is.finite(latest_atr) || is.na(latest_atr)) {
+    latest_atr <- atr_fallback
+  }
+
+  if (!is.finite(latest_atr) || is.na(latest_atr)) {
+    latest_atr <- 0.0035
+  }
+
+  projected_low <- expected_close - latest_atr * 0.6
+  projected_high <- expected_close + latest_atr * 0.6
+
+  tibble::tibble(
+    horizon = horizon_name,
+    last_date = latest$date,
+    last_close = current_close,
+    forecast_close = expected_close,
+    projected_low = projected_low,
+    projected_high = projected_high,
+    support = levels$support,
+    resistance = levels$resistance,
+    atr = latest_atr,
+    rsi = latest_rsi,
+    bias_score = forecast_return,
+    bias = classify_bias(forecast_return),
+    context_adjustment = external_adjustment,
+    context_label = context_label
+  )
+}
+
+session_windows <- tibble::tibble(
+  session = c("Asian", "London", "New York"),
+  start_hour = c(0L, 7L, 15L),
+  end_hour = c(8L, 16L, 23L)
+)
+
+compute_vwap <- function(df) {
+  if (!"volume" %in% names(df) || all(is.na(df$volume)) || sum(df$volume, na.rm = TRUE) <= 0) {
+    return(rep(NA_real_, nrow(df)))
+  }
+
+  typical_price <- (df$high + df$low + df$close) / 3
+  cumsum(typical_price * df$volume) / cumsum(df$volume)
+}
+
+expand_intraday_sessions <- function(intraday_df) {
+  base_df <- intraday_df |>
+    dplyr::mutate(
+      timestamp_utc = lubridate::with_tz(timestamp, tzone = "UTC"),
+      trade_date = as.Date(timestamp_utc),
+      hour_utc = lubridate::hour(timestamp_utc)
+    )
+
+  expanded <- lapply(seq_len(nrow(session_windows)), function(i) {
+    win <- session_windows[i, ]
+    base_df |>
+      dplyr::filter(hour_utc >= win$start_hour[[1]], hour_utc < win$end_hour[[1]]) |>
+      dplyr::mutate(
+        session = win$session[[1]],
+        session_start_utc = win$start_hour[[1]],
+        session_end_utc = win$end_hour[[1]]
+      )
+  })
+
+  dplyr::bind_rows(expanded)
+}
+
+build_session_forecast <- function(intraday_df) {
+  session_df <- expand_intraday_sessions(intraday_df)
+
+  if (nrow(session_df) == 0) {
+    return(list(summary = NULL, enriched = session_df))
+  }
+
+  enriched <- session_df |>
+    dplyr::group_by(trade_date) |>
+    dplyr::mutate(vwap = compute_vwap(dplyr::cur_data_all())) |>
+    dplyr::ungroup()
+
+  session_summary <- enriched |>
+    dplyr::group_by(trade_date, session) |>
+    dplyr::summarise(
+      open = dplyr::first(open),
+      high = max(high, na.rm = TRUE),
+      low = min(low, na.rm = TRUE),
+      close = dplyr::last(close),
+      session_range = high - low,
+      volume = if (all(is.na(volume))) NA_real_ else sum(volume, na.rm = TRUE),
+      vwap = latest_non_na(vwap),
+      .groups = "drop"
+    ) |>
+    dplyr::group_by(session) |>
+    dplyr::mutate(
+      return_1 = close / dplyr::lag(close) - 1,
+      range_avg = mean(dplyr::lag(session_range, default = NA_real_), na.rm = TRUE),
+      rsi_5 = TTR::RSI(close, n = 5)
+    ) |>
+    dplyr::ungroup()
+
+  latest_by_session <- session_summary |>
+    dplyr::group_by(session) |>
+    dplyr::slice_tail(n = 1) |>
+    dplyr::ungroup() |>
+    dplyr::mutate(
+      avg_return = dplyr::coalesce(return_1, 0),
+      projected_move = dplyr::coalesce(avg_return, 0) * close,
+      projected_low = close - dplyr::coalesce(range_avg, session_range, 0.0015) * 0.55,
+      projected_high = close + dplyr::coalesce(range_avg, session_range, 0.0015) * 0.55,
+      bias = vapply(avg_return, classify_bias, character(1), threshold = 0.0008),
+      session_window = paste0(session_start_utc, ":00-", session_end_utc, ":00 UTC")
+    )
+
+  list(summary = latest_by_session, enriched = enriched)
+}
+
+is_month_end_trading_day <- function(dates, trailing_days = 2) {
+  month_groups <- format(dates, "%Y-%m")
+  rank_in_month_end <- ave(
+    seq_along(dates),
+    month_groups,
+    FUN = function(idx) rev(seq_along(idx))
+  )
+  rank_in_month_end <= trailing_days
+}
+
+build_calendar_variant_summary <- function(daily_df) {
+  ordered <- daily_df |>
+    dplyr::arrange(date) |>
+    dplyr::mutate(
+      weekday_num = lubridate::wday(date, week_start = 1),
+      weekday = as.character(lubridate::wday(date, label = TRUE, abbr = FALSE, week_start = 1)),
+      week_id = format(lubridate::floor_date(date, unit = "week", week_start = 1), "%Y-%m-%d"),
+      month_end_flag = is_month_end_trading_day(date, trailing_days = 2),
+      day_return = close / open - 1,
+      next_day_return = dplyr::lead(close) / close - 1,
+      range = high - low
+    )
+
+  variant_rows <- dplyr::bind_rows(
+    ordered |>
+      dplyr::filter(weekday_num %in% c(1, 2)) |>
+      dplyr::mutate(variant = "Week Open"),
+    ordered |>
+      dplyr::filter(weekday_num == 5) |>
+      dplyr::mutate(variant = "Friday"),
+    ordered |>
+      dplyr::group_by(week_id) |>
+      dplyr::slice_tail(n = 1) |>
+      dplyr::ungroup() |>
+      dplyr::mutate(variant = "Week End"),
+    ordered |>
+      dplyr::filter(month_end_flag) |>
+      dplyr::mutate(variant = "Month End")
+  )
+
+  if (nrow(variant_rows) == 0) {
+    return(NULL)
+  }
+
+  variant_rows |>
+    dplyr::group_by(variant) |>
+    dplyr::summarise(
+      observations = dplyr::n(),
+      last_date = max(date, na.rm = TRUE),
+      avg_day_return = mean(day_return, na.rm = TRUE),
+      avg_next_day_return = mean(next_day_return, na.rm = TRUE),
+      avg_range = mean(range, na.rm = TRUE),
+      latest_close = close[which.max(date)][1],
+      last_weekday = weekday[which.max(date)][1],
+      .groups = "drop"
+    ) |>
+    dplyr::mutate(
+      projected_low = latest_close - avg_range * 0.45,
+      projected_high = latest_close + avg_range * 0.45,
+      bias = vapply(avg_next_day_return, classify_bias, character(1), threshold = 0.0010),
+      narrative = dplyr::case_when(
+        variant == "Week Open" ~ "Captures early-week positioning and opening flow.",
+        variant == "Friday" ~ "Captures Friday profit-taking, hedging, and book-squaring behaviour.",
+        variant == "Week End" ~ "Captures the final trading-day tendency of each week.",
+        variant == "Month End" ~ "Captures month-end fixing and balance-sheet adjustment flow.",
+        TRUE ~ "Calendar-context variant."
+      )
+    )
+}
+```
+
+```{r data-acquisition}
+start_date <- Sys.Date() - params$lookback_days
+
+daily_df <- download_yahoo_ohlc(params$symbol, start_date)
+dxy_daily_df <- download_yahoo_ohlc(params$dxy_symbol, start_date)
+
+weekly_df <- aggregate_ohlc(daily_df, "weekly") |>
+  dplyr::filter(!is.na(close))
+
+monthly_df <- aggregate_ohlc(daily_df, "monthly") |>
+  dplyr::filter(!is.na(close))
+
+dxy_weekly_df <- aggregate_ohlc(dxy_daily_df, "weekly") |>
+  dplyr::filter(!is.na(close))
+
+dxy_monthly_df <- aggregate_ohlc(dxy_daily_df, "monthly") |>
+  dplyr::filter(!is.na(close))
+
+intraday_available <- isTRUE(params$use_intraday_session_data) &&
+  !is.na(params$intraday_csv_path) &&
+  file.exists(params$intraday_csv_path)
+
+intraday_df <- NULL
+intraday_note <- NULL
+
+if (intraday_available) {
+  intraday_df <- tryCatch(
+    {
+      raw_intraday <- readr::read_csv(params$intraday_csv_path, show_col_types = FALSE)
+      normalize_intraday_columns(raw_intraday)
+    },
+    error = function(e) {
+      intraday_note <<- paste("Intraday CSV could not be used:", e$message)
+      NULL
+    }
+  )
+} else {
+  intraday_note <- paste(
+    "Session forecasts are disabled because no valid intraday CSV was provided.",
+    "Set `use_intraday_session_data: true` and pass an `intraday_csv_path` to enable them."
+  )
+}
+```
+
+```{r forecasts}
+dxy_daily_context <- build_dxy_context(dxy_daily_df, "Daily")
+dxy_weekly_context <- build_dxy_context(dxy_weekly_df, "Weekly")
+dxy_monthly_context <- build_dxy_context(dxy_monthly_df, "Monthly")
+
+daily_forecast_base <- build_forecast(daily_df, "Daily")
+weekly_forecast_base <- build_forecast(weekly_df, "Weekly")
+monthly_forecast_base <- build_forecast(monthly_df, "Monthly")
+
+daily_forecast <- build_forecast(
+  daily_df,
+  "Daily",
+  external_adjustment = if (isTRUE(params$use_dxy_context)) dxy_daily_context$eurusd_adjustment[[1]] else 0,
+  context_label = if (isTRUE(params$use_dxy_context)) "DXY-adjusted" else "Price-only"
+)
+weekly_forecast <- build_forecast(
+  weekly_df,
+  "Weekly",
+  external_adjustment = if (isTRUE(params$use_dxy_context)) dxy_weekly_context$eurusd_adjustment[[1]] else 0,
+  context_label = if (isTRUE(params$use_dxy_context)) "DXY-adjusted" else "Price-only"
+)
+monthly_forecast <- build_forecast(
+  monthly_df,
+  "Monthly",
+  external_adjustment = if (isTRUE(params$use_dxy_context)) dxy_monthly_context$eurusd_adjustment[[1]] else 0,
+  context_label = if (isTRUE(params$use_dxy_context)) "DXY-adjusted" else "Price-only"
+)
+
+daily_mc <- run_monte_carlo(daily_df, "Daily", steps_ahead = 1)
+weekly_mc <- run_monte_carlo(weekly_df, "Weekly", steps_ahead = 1)
+monthly_mc <- run_monte_carlo(monthly_df, "Monthly", steps_ahead = 1)
+
+daily_mc_refined <- run_refined_monte_carlo(daily_df, "Daily", horizon_days = 1)
+weekly_mc_refined <- run_refined_monte_carlo(daily_df, "Weekly", horizon_days = 5)
+monthly_mc_refined <- run_refined_monte_carlo(daily_df, "Monthly", horizon_days = 21)
+
+daily_mc_bootstrap <- run_bootstrap_monte_carlo(daily_df, "Daily", horizon_days = 1)
+weekly_mc_bootstrap <- run_bootstrap_monte_carlo(daily_df, "Weekly", horizon_days = 5)
+monthly_mc_bootstrap <- run_bootstrap_monte_carlo(daily_df, "Monthly", horizon_days = 21)
+
+daily_mc_regime <- run_regime_aware_monte_carlo(daily_df, "Daily", horizon_days = 1)
+weekly_mc_regime <- run_regime_aware_monte_carlo(daily_df, "Weekly", horizon_days = 5)
+monthly_mc_regime <- run_regime_aware_monte_carlo(daily_df, "Monthly", horizon_days = 21)
+
+forecast_table <- dplyr::bind_rows(daily_forecast, weekly_forecast, monthly_forecast) |>
+  dplyr::mutate(
+    `Last Close` = fmt_price(last_close),
+    `Forecast Close` = fmt_price(forecast_close),
+    `Projected Low` = fmt_price(projected_low),
+    `Projected High` = fmt_price(projected_high),
+    `Support` = fmt_price(support),
+    `Resistance` = fmt_price(resistance),
+    `RSI(14)` = ifelse(is.na(rsi), "N/A", formatC(rsi, format = "f", digits = 1)),
+    `Bias Score` = fmt_pct(bias_score),
+    `DXY Adjustment` = fmt_pct(context_adjustment),
+    `Model Context` = context_label
+  ) |>
+  dplyr::select(
+    Horizon = horizon,
+    Bias = bias,
+    `Last Close`,
+    `Forecast Close`,
+    `Projected Low`,
+    `Projected High`,
+    Support,
+    Resistance,
+    `RSI(14)`,
+    `Bias Score`,
+    `DXY Adjustment`,
+    `Model Context`
+  )
+
+dxy_comparison_table <- dplyr::bind_rows(
+  daily_forecast_base |> dplyr::mutate(model = "Price-only"),
+  weekly_forecast_base |> dplyr::mutate(model = "Price-only"),
+  monthly_forecast_base |> dplyr::mutate(model = "Price-only"),
+  daily_forecast |> dplyr::mutate(model = if (isTRUE(params$use_dxy_context)) "DXY-adjusted" else "Price-only"),
+  weekly_forecast |> dplyr::mutate(model = if (isTRUE(params$use_dxy_context)) "DXY-adjusted" else "Price-only"),
+  monthly_forecast |> dplyr::mutate(model = if (isTRUE(params$use_dxy_context)) "DXY-adjusted" else "Price-only")
+) |>
+  dplyr::mutate(
+    `Forecast Close` = fmt_price(forecast_close),
+    `Projected Low` = fmt_price(projected_low),
+    `Projected High` = fmt_price(projected_high),
+    `Bias Score` = fmt_pct(bias_score),
+    `DXY Adjustment` = fmt_pct(context_adjustment)
+  ) |>
+  dplyr::select(
+    Horizon = horizon,
+    Model = model,
+    Bias = bias,
+    `Forecast Close`,
+    `Projected Low`,
+    `Projected High`,
+    `Bias Score`,
+    `DXY Adjustment`
+  )
+
+daily_features <- compute_horizon_features(daily_df)
+weekly_features <- compute_horizon_features(weekly_df)
+monthly_features <- compute_horizon_features(monthly_df)
+dxy_daily_features <- compute_horizon_features(dxy_daily_df)
+
+mc_summary_table <- dplyr::bind_rows(
+  daily_mc$summary,
+  weekly_mc$summary,
+  monthly_mc$summary
+) |>
+  dplyr::mutate(
+    `Bullish Probability` = fmt_pct(bullish_probability),
+    `Bearish Probability` = fmt_pct(bearish_probability),
+    `Median Simulated Close` = fmt_price(median_close),
+    `P10 Close` = fmt_price(p10_close),
+    `P90 Close` = fmt_price(p90_close),
+    `Simulated Move SD` = fmt_pct(simulated_move_sd)
+  ) |>
+  dplyr::select(
+    Horizon = horizon,
+    Simulations = simulations,
+    `Bullish Probability`,
+    `Bearish Probability`,
+    `Median Simulated Close`,
+    `P10 Close`,
+    `P90 Close`,
+    `Simulated Move SD`
+  )
+
+mc_paths_plot <- dplyr::bind_rows(
+  daily_mc$paths,
+  weekly_mc$paths,
+  monthly_mc$paths
+)
+
+mc_refined_summary_table <- dplyr::bind_rows(
+  daily_mc_refined$summary,
+  weekly_mc_refined$summary,
+  monthly_mc_refined$summary
+) |>
+  dplyr::mutate(
+    `Trading Days` = horizon_days,
+    `Bullish Probability` = fmt_pct(bullish_probability),
+    `Bearish Probability` = fmt_pct(bearish_probability),
+    `Median Simulated Close` = fmt_price(median_close),
+    `P10 Close` = fmt_price(p10_close),
+    `P90 Close` = fmt_price(p90_close),
+    `Simulated Move SD` = fmt_pct(simulated_move_sd)
+  ) |>
+  dplyr::select(
+    Horizon = horizon,
+    `Trading Days`,
+    Simulations = simulations,
+    `Bullish Probability`,
+    `Bearish Probability`,
+    `Median Simulated Close`,
+    `P10 Close`,
+    `P90 Close`,
+    `Simulated Move SD`
+  )
+
+mc_refined_paths_plot <- dplyr::bind_rows(
+  daily_mc_refined$paths,
+  weekly_mc_refined$paths,
+  monthly_mc_refined$paths
+)
+
+mc_comparison_table <- dplyr::bind_rows(
+  dplyr::bind_rows(daily_mc$summary, weekly_mc$summary, monthly_mc$summary) |>
+    dplyr::mutate(model = "Baseline"),
+  dplyr::bind_rows(daily_mc_refined$summary, weekly_mc_refined$summary, monthly_mc_refined$summary) |>
+    dplyr::mutate(model = "Refined")
+) |>
+  dplyr::mutate(
+    `Bullish Probability` = fmt_pct(bullish_probability),
+    `Median Close` = fmt_price(median_close),
+    `P10 Close` = fmt_price(p10_close),
+    `P90 Close` = fmt_price(p90_close),
+    `Move SD` = fmt_pct(simulated_move_sd)
+  ) |>
+  dplyr::select(
+    Horizon = horizon,
+    Model = model,
+    `Bullish Probability`,
+    `Median Close`,
+    `P10 Close`,
+    `P90 Close`,
+    `Move SD`
+  )
+
+mc_bootstrap_summary_table <- dplyr::bind_rows(
+  daily_mc_bootstrap$summary,
+  weekly_mc_bootstrap$summary,
+  monthly_mc_bootstrap$summary
+) |>
+  dplyr::mutate(
+    `Trading Days` = horizon_days,
+    `Bullish Probability` = fmt_pct(bullish_probability),
+    `Bearish Probability` = fmt_pct(bearish_probability),
+    `Median Simulated Close` = fmt_price(median_close),
+    `P10 Close` = fmt_price(p10_close),
+    `P90 Close` = fmt_price(p90_close),
+    `Simulated Move SD` = fmt_pct(simulated_move_sd)
+  ) |>
+  dplyr::select(
+    Horizon = horizon,
+    `Trading Days`,
+    Simulations = simulations,
+    `Bullish Probability`,
+    `Bearish Probability`,
+    `Median Simulated Close`,
+    `P10 Close`,
+    `P90 Close`,
+    `Simulated Move SD`
+  )
+
+mc_bootstrap_paths_plot <- dplyr::bind_rows(
+  daily_mc_bootstrap$paths,
+  weekly_mc_bootstrap$paths,
+  monthly_mc_bootstrap$paths
+)
+
+mc_regime_summary_table <- dplyr::bind_rows(
+  daily_mc_regime$summary,
+  weekly_mc_regime$summary,
+  monthly_mc_regime$summary
+) |>
+  dplyr::mutate(
+    `Trading Days` = horizon_days,
+    Regime = active_regime,
+    `Bullish Probability` = fmt_pct(bullish_probability),
+    `Bearish Probability` = fmt_pct(bearish_probability),
+    `Median Simulated Close` = fmt_price(median_close),
+    `P10 Close` = fmt_price(p10_close),
+    `P90 Close` = fmt_price(p90_close),
+    `Simulated Move SD` = fmt_pct(simulated_move_sd)
+  ) |>
+  dplyr::select(
+    Horizon = horizon,
+    Regime,
+    `Trading Days`,
+    Simulations = simulations,
+    `Bullish Probability`,
+    `Bearish Probability`,
+    `Median Simulated Close`,
+    `P10 Close`,
+    `P90 Close`,
+    `Simulated Move SD`
+  )
+
+mc_regime_paths_plot <- dplyr::bind_rows(
+  daily_mc_regime$paths,
+  weekly_mc_regime$paths,
+  monthly_mc_regime$paths
+)
+
+mc_all_models_comparison <- dplyr::bind_rows(
+  dplyr::bind_rows(daily_mc$summary, weekly_mc$summary, monthly_mc$summary) |>
+    dplyr::mutate(model = "Baseline"),
+  dplyr::bind_rows(daily_mc_refined$summary, weekly_mc_refined$summary, monthly_mc_refined$summary) |>
+    dplyr::mutate(model = "Refined"),
+  dplyr::bind_rows(daily_mc_bootstrap$summary, weekly_mc_bootstrap$summary, monthly_mc_bootstrap$summary) |>
+    dplyr::mutate(model = "Bootstrap"),
+  dplyr::bind_rows(daily_mc_regime$summary, weekly_mc_regime$summary, monthly_mc_regime$summary) |>
+    dplyr::mutate(model = "Regime-Aware")
+) |>
+  dplyr::mutate(
+    Regime = dplyr::coalesce(active_regime, NA_character_),
+    `Bullish Probability` = fmt_pct(bullish_probability),
+    `Bearish Probability` = fmt_pct(bearish_probability),
+    `Median Close` = fmt_price(median_close),
+    `P10 Close` = fmt_price(p10_close),
+    `P90 Close` = fmt_price(p90_close),
+    `Move SD` = fmt_pct(simulated_move_sd)
+  ) |>
+  dplyr::select(
+    Horizon = horizon,
+    Model = model,
+    Regime,
+    Simulations = simulations,
+    `Bullish Probability`,
+    `Bearish Probability`,
+    `Median Close`,
+    `P10 Close`,
+    `P90 Close`,
+    `Move SD`
+  )
+
+session_outputs <- if (!is.null(intraday_df) && nrow(intraday_df) > 0) {
+  build_session_forecast(intraday_df)
+} else {
+  list(summary = NULL, enriched = NULL)
+}
+
+calendar_variant_outputs <- build_calendar_variant_summary(daily_df)
+```
+
+## Forecast Summary
+
+```{r summary-table}
+knitr::kable(
+  forecast_table,
+  caption = "EUR/USD directional forecast summary across daily, weekly, and monthly horizons."
+)
+```
+
+```{r narrative-summary, results='asis'}
+daily_row <- daily_forecast[1, ]
+weekly_row <- weekly_forecast[1, ]
+monthly_row <- monthly_forecast[1, ]
+
+cat(paste0(
+  "**Daily view:** ", daily_row$bias,
+  " bias with an expected trading zone near **", fmt_price(daily_row$projected_low),
+  " - ", fmt_price(daily_row$projected_high),
+  "**. Support sits around **", fmt_price(daily_row$support),
+  "** and resistance around **", fmt_price(daily_row$resistance),
+  "**. RSI is **", ifelse(is.na(daily_row$rsi), "N/A", formatC(daily_row$rsi, format = "f", digits = 1)),
+  "**.\n\n"
+))
+
+cat(paste0(
+  "**Weekly view:** ", weekly_row$bias,
+  " bias with a target close near **", fmt_price(weekly_row$forecast_close),
+  "** and an expected range of **", fmt_price(weekly_row$projected_low),
+  " - ", fmt_price(weekly_row$projected_high),
+  "**.\n\n"
+))
+
+cat(paste0(
+  "**Monthly view:** ", monthly_row$bias,
+  " bias with a target close near **", fmt_price(monthly_row$forecast_close),
+  "**. Watch structural support near **", fmt_price(monthly_row$support),
+  "** and upside pressure near **", fmt_price(monthly_row$resistance),
+  "**."
+))
+```
+
+## DXY Context
+
+```{r dxy-context-summary}
+dxy_context_table <- dplyr::bind_rows(
+  dxy_daily_context,
+  dxy_weekly_context,
+  dxy_monthly_context
+) |>
+  dplyr::mutate(
+    `DXY Close` = fmt_price(dxy_last_close, digits = 3),
+    `DXY RSI(14)` = ifelse(is.na(dxy_rsi), "N/A", formatC(dxy_rsi, format = "f", digits = 1)),
+    `DXY Return` = fmt_pct(dxy_return),
+    `USD Pressure` = fmt_pct(dxy_pressure),
+    `EURUSD Adjustment` = fmt_pct(eurusd_adjustment)
+  ) |>
+  dplyr::select(
+    Horizon = horizon,
+    `DXY Bias` = dxy_bias,
+    `EURUSD Effect` = eurusd_effect,
+    `DXY Close`,
+    `DXY RSI(14)`,
+    `DXY Return`,
+    `USD Pressure`,
+    `EURUSD Adjustment`
+  )
+
+knitr::kable(
+  dxy_context_table,
+  caption = "DXY context used to adjust the EUR/USD directional forecast."
+)
+```
+
+```{r dxy-comparison}
+knitr::kable(
+  dxy_comparison_table,
+  caption = "Price-only vs DXY-adjusted EUR/USD forecast comparison."
+)
+```
+
+```{r dxy-narrative, results='asis'}
+cat(paste0(
+  "**Daily DXY context:** DXY is currently assessed as **", dxy_daily_context$dxy_bias[[1]],
+  "**, which creates a **", dxy_daily_context$eurusd_effect[[1]],
+  "** effect on EUR/USD in the adjusted model.\n\n"
+))
+
+cat(paste0(
+  "**Why it matters:** DXY is not used as a known future value. Instead, recent DXY drift, momentum, and RSI are treated as a live USD-pressure filter on the EUR/USD outlook."
+))
+```
+
+```{r dxy-chart}
+dxy_plot_df <- dxy_daily_features |>
+  dplyr::select(date, close, rsi_14) |>
+  dplyr::filter(!is.na(close))
+
+ggplot(dxy_plot_df, aes(x = date, y = close)) +
+  geom_line(color = "#6c757d", linewidth = 0.8) +
+  scale_y_continuous(labels = scales::number_format(accuracy = 0.01)) +
+  labs(
+    title = "DXY Daily Close",
+    subtitle = "Used as a USD context layer for EUR/USD bias adjustment",
+    x = NULL,
+    y = "DXY"
+  ) +
+  theme_minimal(base_size = 12)
+```
+
+## Monte Carlo Outlook
+
+```{r monte-carlo-summary}
+knitr::kable(
+  mc_summary_table,
+  caption = paste(
+    "Monte Carlo probability summary using",
+    params$monte_carlo_paths,
+    "simulated paths per horizon."
+  )
+)
+```
+
+```{r monte-carlo-narrative, results='asis'}
+daily_mc_row <- daily_mc$summary[1, ]
+weekly_mc_row <- weekly_mc$summary[1, ]
+monthly_mc_row <- monthly_mc$summary[1, ]
+
+cat(paste0(
+  "**Daily Monte Carlo:** median close **", fmt_price(daily_mc_row$median_close),
+  "** with an 80% probability band from **", fmt_price(daily_mc_row$p10_close),
+  " to ", fmt_price(daily_mc_row$p90_close),
+  "**. Simulated bullish probability is **", fmt_pct(daily_mc_row$bullish_probability),
+  "**.\n\n"
+))
+
+cat(paste0(
+  "**Weekly Monte Carlo:** median close **", fmt_price(weekly_mc_row$median_close),
+  "** with bullish probability at **", fmt_pct(weekly_mc_row$bullish_probability),
+  "**.\n\n"
+))
+
+cat(paste0(
+  "**Monthly Monte Carlo:** median close **", fmt_price(monthly_mc_row$median_close),
+  "** with an 80% band of **", fmt_price(monthly_mc_row$p10_close),
+  " to ", fmt_price(monthly_mc_row$p90_close),
+  "**."
+))
+```
+
+```{r monte-carlo-paths}
+if (!is.null(mc_paths_plot) && nrow(mc_paths_plot) > 0) {
+  ggplot(mc_paths_plot, aes(x = step, y = price, group = interaction(horizon, sim_id))) +
+    geom_line(alpha = 0.12, color = "#457b9d", linewidth = 0.4) +
+    facet_wrap(~horizon, scales = "free_y") +
+    scale_y_continuous(labels = scales::number_format(accuracy = 0.0001)) +
+    labs(
+      title = "Sample Monte Carlo Price Paths",
+      subtitle = "A subset of simulated paths is shown for readability",
+      x = "Forecast Step",
+      y = "Simulated Price"
+    ) +
+    theme_minimal(base_size = 12)
+}
+```
+
+## Refined Monte Carlo Outlook
+
+```{r refined-monte-carlo-summary}
+knitr::kable(
+  mc_refined_summary_table,
+  caption = paste(
+    "Refined Monte Carlo summary using compounded daily returns over trading-day windows and",
+    params$monte_carlo_paths,
+    "simulated paths per horizon."
+  )
+)
+```
+
+```{r refined-monte-carlo-narrative, results='asis'}
+daily_mc_refined_row <- daily_mc_refined$summary[1, ]
+weekly_mc_refined_row <- weekly_mc_refined$summary[1, ]
+monthly_mc_refined_row <- monthly_mc_refined$summary[1, ]
+
+cat(paste0(
+  "**Daily refined Monte Carlo:** median close **", fmt_price(daily_mc_refined_row$median_close),
+  "** with bullish probability **", fmt_pct(daily_mc_refined_row$bullish_probability),
+  "**.\n\n"
+))
+
+cat(paste0(
+  "**Weekly refined Monte Carlo:** built from rolling **5-trading-day** compounded returns, with an 80% band from **",
+  fmt_price(weekly_mc_refined_row$p10_close), " to ", fmt_price(weekly_mc_refined_row$p90_close),
+  "**.\n\n"
+))
+
+cat(paste0(
+  "**Monthly refined Monte Carlo:** built from rolling **21-trading-day** compounded returns, with median close **",
+  fmt_price(monthly_mc_refined_row$median_close), "**."
+))
+```
+
+```{r refined-monte-carlo-comparison}
+knitr::kable(
+  mc_comparison_table,
+  caption = "Baseline vs refined Monte Carlo comparison."
+)
+```
+
+```{r refined-monte-carlo-paths}
+if (!is.null(mc_refined_paths_plot) && nrow(mc_refined_paths_plot) > 0) {
+  ggplot(mc_refined_paths_plot, aes(x = step, y = price, group = interaction(horizon, sim_id))) +
+    geom_line(alpha = 0.12, color = "#e76f51", linewidth = 0.4) +
+    facet_wrap(~horizon, scales = "free_y") +
+    scale_y_continuous(labels = scales::number_format(accuracy = 0.0001)) +
+    labs(
+      title = "Sample Refined Monte Carlo Price Paths",
+      subtitle = "Weekly and monthly paths are driven by compounded daily-return windows",
+      x = "Trading Day Step",
+      y = "Simulated Price"
+    ) +
+    theme_minimal(base_size = 12)
+}
+```
+
+## Bootstrap Monte Carlo Outlook
+
+```{r bootstrap-monte-carlo-summary}
+knitr::kable(
+  mc_bootstrap_summary_table,
+  caption = paste(
+    "Bootstrap Monte Carlo summary using resampled historical daily returns and",
+    params$monte_carlo_paths,
+    "simulated paths per horizon."
+  )
+)
+```
+
+```{r bootstrap-monte-carlo-narrative, results='asis'}
+daily_mc_bootstrap_row <- daily_mc_bootstrap$summary[1, ]
+weekly_mc_bootstrap_row <- weekly_mc_bootstrap$summary[1, ]
+monthly_mc_bootstrap_row <- monthly_mc_bootstrap$summary[1, ]
+
+cat(paste0(
+  "**Daily bootstrap Monte Carlo:** median close **", fmt_price(daily_mc_bootstrap_row$median_close),
+  "** with bullish probability **", fmt_pct(daily_mc_bootstrap_row$bullish_probability),
+  "**.\n\n"
+))
+
+cat(paste0(
+  "**Weekly bootstrap Monte Carlo:** resamples individual historical daily returns over **5 trading days**, producing an 80% band from **",
+  fmt_price(weekly_mc_bootstrap_row$p10_close), " to ", fmt_price(weekly_mc_bootstrap_row$p90_close),
+  "**.\n\n"
+))
+
+cat(paste0(
+  "**Monthly bootstrap Monte Carlo:** resamples over **21 trading days** with median close **",
+  fmt_price(monthly_mc_bootstrap_row$median_close), "**."
+))
+```
+
+```{r bootstrap-monte-carlo-paths}
+if (!is.null(mc_bootstrap_paths_plot) && nrow(mc_bootstrap_paths_plot) > 0) {
+  ggplot(mc_bootstrap_paths_plot, aes(x = step, y = price, group = interaction(horizon, sim_id))) +
+    geom_line(alpha = 0.12, color = "#2a9d8f", linewidth = 0.4) +
+    facet_wrap(~horizon, scales = "free_y") +
+    scale_y_continuous(labels = scales::number_format(accuracy = 0.0001)) +
+    labs(
+      title = "Sample Bootstrap Monte Carlo Price Paths",
+      subtitle = "Paths are created by resampling observed historical daily returns",
+      x = "Trading Day Step",
+      y = "Simulated Price"
+    ) +
+    theme_minimal(base_size = 12)
+}
+```
+
+## Regime-Aware Monte Carlo Outlook
+
+```{r regime-monte-carlo-summary}
+knitr::kable(
+  mc_regime_summary_table,
+  caption = paste(
+    "Regime-aware Monte Carlo summary using returns sampled from the active market regime and",
+    params$monte_carlo_paths,
+    "simulated paths per horizon."
+  )
+)
+```
+
+```{r regime-monte-carlo-narrative, results='asis'}
+daily_mc_regime_row <- daily_mc_regime$summary[1, ]
+weekly_mc_regime_row <- weekly_mc_regime$summary[1, ]
+monthly_mc_regime_row <- monthly_mc_regime$summary[1, ]
+
+cat(paste0(
+  "**Daily regime-aware Monte Carlo:** current regime is **", ifelse(is.na(daily_mc_regime_row$active_regime), "N/A", daily_mc_regime_row$active_regime),
+  "** with median close **", fmt_price(daily_mc_regime_row$median_close), "**.\n\n"
+))
+
+cat(paste0(
+  "**Weekly regime-aware Monte Carlo:** the simulation samples only from returns that resemble the current regime, giving an 80% band from **",
+  fmt_price(weekly_mc_regime_row$p10_close), " to ", fmt_price(weekly_mc_regime_row$p90_close),
+  "**.\n\n"
+))
+
+cat(paste0(
+  "**Monthly regime-aware Monte Carlo:** bullish probability is **",
+  fmt_pct(monthly_mc_regime_row$bullish_probability), "** while staying conditioned on the active regime."
+))
+```
+
+```{r regime-monte-carlo-paths}
+if (!is.null(mc_regime_paths_plot) && nrow(mc_regime_paths_plot) > 0) {
+  ggplot(mc_regime_paths_plot, aes(x = step, y = price, group = interaction(horizon, sim_id))) +
+    geom_line(alpha = 0.12, color = "#6d597a", linewidth = 0.4) +
+    facet_wrap(~horizon, scales = "free_y") +
+    scale_y_continuous(labels = scales::number_format(accuracy = 0.0001)) +
+    labs(
+      title = "Sample Regime-Aware Monte Carlo Price Paths",
+      subtitle = "Simulations are conditioned on the active trend and RSI regime",
+      x = "Trading Day Step",
+      y = "Simulated Price"
+    ) +
+    theme_minimal(base_size = 12)
+}
+```
+
+## Combined Simulation Comparison
+
+```{r all-models-comparison}
+knitr::kable(
+  mc_all_models_comparison,
+  caption = "Combined comparison of baseline, refined, bootstrap, and regime-aware simulations."
+)
+```
+
+## Daily Structure
+
+```{r daily-price-chart}
+plot_df <- daily_features |>
+  dplyr::select(date, close, sma_5, sma_20)
+
+ggplot(plot_df, aes(x = date)) +
+  geom_line(aes(y = close, color = "Close"), linewidth = 0.8) +
+  geom_line(aes(y = sma_5, color = "SMA 5"), linewidth = 0.7, na.rm = TRUE) +
+  geom_line(aes(y = sma_20, color = "SMA 20"), linewidth = 0.7, na.rm = TRUE) +
+  scale_color_manual(values = c("Close" = "#0d3b66", "SMA 5" = "#ee964b", "SMA 20" = "#c1121f")) +
+  scale_y_continuous(labels = scales::number_format(accuracy = 0.0001)) +
+  labs(
+    title = "Daily EUR/USD Close With Short-Term Trend Anchors",
+    x = NULL,
+    y = "Price",
+    color = NULL
+  ) +
+  theme_minimal(base_size = 12) +
+  theme(legend.position = "top")
+```
+
+```{r daily-rsi-chart}
+rsi_plot_df <- daily_features |>
+  dplyr::select(date, rsi_14) |>
+  dplyr::filter(!is.na(rsi_14))
+
+ggplot(rsi_plot_df, aes(x = date, y = rsi_14)) +
+  geom_line(color = "#1d3557", linewidth = 0.8) +
+  geom_hline(yintercept = 70, linetype = "dashed", color = "#c1121f") +
+  geom_hline(yintercept = 30, linetype = "dashed", color = "#2a9d8f") +
+  labs(
+    title = "Daily RSI(14)",
+    x = NULL,
+    y = "RSI"
+  ) +
+  theme_minimal(base_size = 12)
+```
+
+## Weekly And Monthly Context
+
+```{r multi-horizon-rsi-table}
+rsi_context <- tibble::tibble(
+  Horizon = c("Daily", "Weekly", "Monthly"),
+  `Latest RSI(14)` = c(
+    latest_non_na(daily_features$rsi_14),
+    latest_non_na(weekly_features$rsi_14),
+    latest_non_na(monthly_features$rsi_14)
+  )
+) |>
+  dplyr::mutate(`Latest RSI(14)` = ifelse(is.na(`Latest RSI(14)`), "N/A", formatC(`Latest RSI(14)`, format = "f", digits = 1)))
+
+knitr::kable(
+  rsi_context,
+  caption = "RSI context across all forecast horizons."
+)
+```
+
+```{r weekly-monthly-price-chart}
+wm_plot_df <- dplyr::bind_rows(
+  weekly_df |> dplyr::mutate(horizon = "Weekly"),
+  monthly_df |> dplyr::mutate(horizon = "Monthly")
+)
+
+ggplot(wm_plot_df, aes(x = date, y = close, color = horizon)) +
+  geom_line(linewidth = 0.9) +
+  scale_color_manual(values = c("Weekly" = "#3a86ff", "Monthly" = "#ff006e")) +
+  scale_y_continuous(labels = scales::number_format(accuracy = 0.0001)) +
+  labs(
+    title = "Weekly vs Monthly EUR/USD Closing Structure",
+    x = NULL,
+    y = "Price",
+    color = NULL
+  ) +
+  theme_minimal(base_size = 12) +
+  theme(legend.position = "top")
+```
+
+## Session Forecasts
+
+```{r session-summary, results='asis'}
+if (is.null(session_outputs$summary) || nrow(session_outputs$summary) == 0) {
+  cat(paste0(
+    intraday_note,
+    "\n\n",
+    "To enable session analysis, provide an intraday CSV exported from MT4/MT5, your broker, or another source with timestamp, open, high, low, close, and optional volume/tick volume columns."
+  ))
+} else {
+  cat("Session forecasts are based on the most recent available intraday history grouped into overlapping fixed UTC trading windows: Asian 00:00-08:00, London 07:00-16:00, and New York 15:00-23:00.\n\n")
+}
+```
+
+```{r session-table}
+if (!is.null(session_outputs$summary) && nrow(session_outputs$summary) > 0) {
+  session_table <- session_outputs$summary |>
+    dplyr::transmute(
+      Session = session,
+      `UTC Window` = session_window,
+      `Last Session Date` = as.character(trade_date),
+      Bias = bias,
+      `Last Close` = fmt_price(close),
+      `Projected Low` = fmt_price(projected_low),
+      `Projected High` = fmt_price(projected_high),
+      `Session VWAP` = fmt_price(vwap),
+      `Session Range` = fmt_price(session_range, digits = 4),
+      `Volume/Tick Volume` = ifelse(is.na(volume), "N/A", format(round(volume, 0), big.mark = ","))
+    )
+
+  knitr::kable(
+    session_table,
+    caption = "Asian, London, and New York session outlooks."
+  )
+}
+```
+
+```{r vwap-chart}
+if (!is.null(session_outputs$enriched) && nrow(session_outputs$enriched) > 0 && any(!is.na(session_outputs$enriched$volume))) {
+  vwap_plot_df <- session_outputs$enriched |>
+    dplyr::filter(!is.na(vwap))
+
+  vwap_plot_df <- utils::tail(vwap_plot_df, 300)
+
+  ggplot(vwap_plot_df, aes(x = timestamp)) +
+    geom_line(aes(y = close, color = "Close"), linewidth = 0.7) +
+    geom_line(aes(y = vwap, color = "VWAP"), linewidth = 0.8) +
+    scale_color_manual(values = c("Close" = "#264653", "VWAP" = "#f4a261")) +
+    scale_y_continuous(labels = scales::number_format(accuracy = 0.0001)) +
+    labs(
+      title = "Intraday Close vs VWAP",
+      subtitle = "Rendered only when a usable volume or tick-volume column exists",
+      x = NULL,
+      y = "Price",
+      color = NULL
+    ) +
+    theme_minimal(base_size = 12) +
+    theme(legend.position = "top")
+} else if (!is.null(session_outputs$enriched) && nrow(session_outputs$enriched) > 0) {
+  plot.new()
+  text(
+    0.5, 0.5,
+    "VWAP not shown because the intraday source does not contain usable volume/tick-volume data.",
+    cex = 1
+  )
+}
+```
+
+## Calendar Flow Context
+
+```{r calendar-variant-summary, results='asis'}
+if (is.null(calendar_variant_outputs) || nrow(calendar_variant_outputs) == 0) {
+  cat("Calendar-flow variants could not be computed from the available daily history.")
+} else {
+  cat("These variants isolate week-open, Friday, week-end, and month-end behaviour so the report can track positioning, fixing, and balance-sheet flow patterns alongside the standard forecast.\n\n")
+}
+```
+
+```{r calendar-variant-table}
+if (!is.null(calendar_variant_outputs) && nrow(calendar_variant_outputs) > 0) {
+  calendar_table <- calendar_variant_outputs |>
+    dplyr::transmute(
+      Variant = variant,
+      Observations = observations,
+      `Last Date` = as.character(last_date),
+      Bias = bias,
+      `Last Close` = fmt_price(latest_close),
+      `Projected Low` = fmt_price(projected_low),
+      `Projected High` = fmt_price(projected_high),
+      `Avg Same-Day Return` = fmt_pct(avg_day_return),
+      `Avg Next-Day Return` = fmt_pct(avg_next_day_return),
+      `Avg Range` = fmt_price(avg_range, digits = 4),
+      Note = narrative
+    )
+
+  knitr::kable(
+    calendar_table,
+    caption = "Calendar-flow variants for week open, Friday, week end, and month end."
+  )
+}
+```
+
+## Data Notes
+
+```{r notes, results='asis'}
+has_intraday_volume <- !is.null(session_outputs$enriched) &&
+  "volume" %in% names(session_outputs$enriched) &&
+  any(!is.na(session_outputs$enriched$volume))
+
+cat(paste0(
+  "- Daily, weekly, and monthly forecasts are built from Yahoo Finance OHLC data for `", params$symbol, "`.\n",
+  "- DXY context is pulled from Yahoo Finance symbol `", params$dxy_symbol, "` and used as a USD pressure filter when `use_dxy_context` is enabled.\n",
+  "- Weekly and monthly bars are aggregated from the downloaded daily series inside the report.\n",
+  "- Monte Carlo sections simulate geometric price paths from recent return drift and volatility; they should be read as probability bands, not certainty.\n",
+  "- The refined Monte Carlo section uses rolling compounded daily returns: 1 trading day for daily, 5 for weekly, and 21 for monthly.\n",
+  "- The bootstrap Monte Carlo section resamples observed historical daily returns rather than assuming a normal distribution.\n",
+  "- The regime-aware Monte Carlo section conditions its simulations on the active trend and RSI regime.\n",
+  "- FX volume is not guaranteed in Yahoo data, so volume-sensitive analytics are only shown when the intraday source provides a usable field.\n",
+  "- Session windows use fixed UTC definitions by default and allow overlap: Asian 00:00-08:00, London 07:00-16:00, New York 15:00-23:00.\n",
+  "- Calendar-flow variants summarise start-of-week, Friday, week-end, and month-end behaviour from the daily history.\n",
+  "- Intraday session mode is currently ",
+  ifelse(!is.null(session_outputs$summary) && nrow(session_outputs$summary) > 0, "enabled", "disabled"),
+  ".\n",
+  "- Intraday volume/VWAP support is currently ",
+  ifelse(has_intraday_volume, "available.", "not available.")
+))
+```
+
+## Website Push
+
+```{r website-push, results='asis'}
+build_horizon_payload <- function(tbl) {
+  tbl2 <- tibble::as_tibble(tbl)
+  tibble::tibble(
+    horizon_key = tolower(tbl2$horizon),
+    payload = lapply(seq_len(nrow(tbl2)), function(i) {
+      list(
+        bias = tbl2$bias[[i]],
+        forecast_close = fmt_price(tbl2$forecast_close[[i]]),
+        projected_low = fmt_price(tbl2$projected_low[[i]]),
+        projected_high = fmt_price(tbl2$projected_high[[i]]),
+        support = fmt_price(tbl2$support[[i]]),
+        resistance = fmt_price(tbl2$resistance[[i]]),
+        rsi = ifelse(is.na(tbl2$rsi[[i]]), "N/A", formatC(tbl2$rsi[[i]], format = "f", digits = 1)),
+        bias_score = fmt_pct(tbl2$bias_score[[i]])
+      )
+    })
+  )
+}
+
+horizon_payload_rows <- build_horizon_payload(dplyr::bind_rows(daily_forecast, weekly_forecast, monthly_forecast))
+horizon_payload <- stats::setNames(horizon_payload_rows$payload, horizon_payload_rows$horizon_key)
+
+session_payload <- if (!is.null(session_outputs$summary) && nrow(session_outputs$summary) > 0) {
+  session_df <- session_outputs$summary |>
+    dplyr::transmute(
+      session = session,
+      session_window = session_window,
+      trade_date = as.character(trade_date),
+      bias = bias,
+      last_close = fmt_price(close),
+      projected_low = fmt_price(projected_low),
+      projected_high = fmt_price(projected_high),
+      session_vwap = fmt_price(vwap),
+      session_range = fmt_price(session_range, digits = 4),
+      volume = ifelse(is.na(volume), "N/A", as.character(round(volume, 0)))
+    ) |>
+    tibble::as_tibble()
+  lapply(seq_len(nrow(session_df)), function(i) as.list(session_df[i, ]))
+} else {
+  list()
+}
+
+calendar_variant_payload <- if (!is.null(calendar_variant_outputs) && nrow(calendar_variant_outputs) > 0) {
+  variant_df <- calendar_variant_outputs |>
+    dplyr::transmute(
+      variant = variant,
+      observations = observations,
+      last_date = as.character(last_date),
+      last_weekday = last_weekday,
+      bias = bias,
+      last_close = fmt_price(latest_close),
+      projected_low = fmt_price(projected_low),
+      projected_high = fmt_price(projected_high),
+      avg_day_return = fmt_pct(avg_day_return),
+      avg_next_day_return = fmt_pct(avg_next_day_return),
+      avg_range = fmt_price(avg_range, digits = 4),
+      note = narrative
+    ) |>
+    tibble::as_tibble()
+  lapply(seq_len(nrow(variant_df)), function(i) as.list(variant_df[i, ]))
+} else {
+  list()
+}
+
+simulation_df <- tibble::as_tibble(mc_all_models_comparison)
+simulation_payload <- lapply(seq_len(nrow(simulation_df)), function(i) {
+  row <- as.list(simulation_df[i, ])
+  names(row) <- c("horizon", "model", "regime", "simulations", "bullish_probability", "bearish_probability", "median_close", "p10_close", "p90_close", "move_sd")
+  row
+})
+
+summary_text <- paste(
+  paste0("Daily bias: ", daily_forecast$bias[[1]], " with range ", fmt_price(daily_forecast$projected_low[[1]]), " to ", fmt_price(daily_forecast$projected_high[[1]])),
+  paste0("Weekly bias: ", weekly_forecast$bias[[1]], " with target close ", fmt_price(weekly_forecast$forecast_close[[1]])),
+  paste0("Monthly bias: ", monthly_forecast$bias[[1]], " with structural range ", fmt_price(monthly_forecast$projected_low[[1]]), " to ", fmt_price(monthly_forecast$projected_high[[1]])),
+  if (!is.null(session_outputs$summary) && nrow(session_outputs$summary) > 0) {
+    paste0("Sessions active: ", paste(session_outputs$summary$session, collapse = ", "))
+  } else {
+    "Sessions inactive: intraday source not available."
+  },
+  if (!is.null(calendar_variant_outputs) && nrow(calendar_variant_outputs) > 0) {
+    paste0("Calendar flow tracked: ", paste(calendar_variant_outputs$variant, collapse = ", "))
+  } else {
+    "Calendar-flow variants unavailable."
+  },
+  sep = " | "
+)
+
+dxy_payload <- list(
+  enabled = isTRUE(params$use_dxy_context),
+  symbol = params$dxy_symbol,
+  horizons = list(
+    daily = list(
+      dxy_bias = dxy_daily_context$dxy_bias[[1]],
+      eurusd_effect = dxy_daily_context$eurusd_effect[[1]],
+      dxy_close = fmt_price(dxy_daily_context$dxy_last_close[[1]], digits = 3),
+      dxy_rsi = ifelse(is.na(dxy_daily_context$dxy_rsi[[1]]), "N/A", formatC(dxy_daily_context$dxy_rsi[[1]], format = "f", digits = 1)),
+      eurusd_adjustment = fmt_pct(dxy_daily_context$eurusd_adjustment[[1]])
+    ),
+    weekly = list(
+      dxy_bias = dxy_weekly_context$dxy_bias[[1]],
+      eurusd_effect = dxy_weekly_context$eurusd_effect[[1]],
+      dxy_close = fmt_price(dxy_weekly_context$dxy_last_close[[1]], digits = 3),
+      dxy_rsi = ifelse(is.na(dxy_weekly_context$dxy_rsi[[1]]), "N/A", formatC(dxy_weekly_context$dxy_rsi[[1]], format = "f", digits = 1)),
+      eurusd_adjustment = fmt_pct(dxy_weekly_context$eurusd_adjustment[[1]])
+    ),
+    monthly = list(
+      dxy_bias = dxy_monthly_context$dxy_bias[[1]],
+      eurusd_effect = dxy_monthly_context$eurusd_effect[[1]],
+      dxy_close = fmt_price(dxy_monthly_context$dxy_last_close[[1]], digits = 3),
+      dxy_rsi = ifelse(is.na(dxy_monthly_context$dxy_rsi[[1]]), "N/A", formatC(dxy_monthly_context$dxy_rsi[[1]], format = "f", digits = 1)),
+      eurusd_adjustment = fmt_pct(dxy_monthly_context$eurusd_adjustment[[1]])
+    )
+  )
+)
+
+forecast_push_payload <- list(
+  symbol = "EURUSD",
+  report_title = "EUR/USD Multi-Horizon Forecast",
+  report_date = format(Sys.time(), "%Y-%m-%d %H:%M:%S %Z"),
+  source = "r_markdown",
+  summary_text = summary_text,
+  forecast_mode = if (isTRUE(params$use_dxy_context)) "dxy_adjusted" else "price_only",
+  horizon_summaries = horizon_payload,
+  horizon_comparison = lapply(seq_len(nrow(tibble::as_tibble(dxy_comparison_table))), function(i) as.list(tibble::as_tibble(dxy_comparison_table)[i, ])),
+  dxy_context = dxy_payload,
+  session_definitions = lapply(seq_len(nrow(session_windows)), function(i) {
+    list(
+      session = session_windows$session[[i]],
+      start_hour_utc = session_windows$start_hour[[i]],
+      end_hour_utc = session_windows$end_hour[[i]]
+    )
+  }),
+  session_forecasts = session_payload,
+  calendar_variants = calendar_variant_payload,
+  simulation_models = simulation_payload,
+  report_artifacts = list(
+    html_file = "eurusd_forecast.html",
+    rmd_file = "eurusd_forecast.Rmd"
+  )
+)
+
+if (!isTRUE(params$push_forecast_api)) {
+  cat(paste0(
+    "Forecast API push is disabled. To send this report to the website, set `push_forecast_api: true` and optionally update `forecast_push_url`.\n\n",
+    "Configured target: `", params$forecast_push_url, "`"
+  ))
+} else {
+  if (!requireNamespace("httr", quietly = TRUE)) {
+    cat("Website push skipped because the `httr` package is not installed.")
+  } else {
+    push_result <- tryCatch(
+      {
+        payload_json <- jsonlite::toJSON(forecast_push_payload, auto_unbox = TRUE, null = "null")
+        payload_sha256 <- digest::digest(payload_json, algo = "sha256", serialize = FALSE)
+        headers <- httr::add_headers(
+          `Content-Type` = "application/json",
+          `X-Payload-SHA256` = payload_sha256
+        )
+        if (!is.na(params$forecast_push_token) && nzchar(params$forecast_push_token)) {
+          payload_signature <- digest::hmac(
+            object = payload_json,
+            key = params$forecast_push_token,
+            algo = "sha256",
+            serialize = FALSE
+          )
+          headers <- httr::add_headers(
+            `Content-Type` = "application/json",
+            `X-Payload-SHA256` = payload_sha256,
+            `X-Forecast-Token` = params$forecast_push_token,
+            `X-Forecast-Signature` = payload_signature
+          )
+        }
+
+        resp <- httr::POST(
+          url = params$forecast_push_url,
+          headers,
+          body = payload_json,
+          encode = "raw",
+          httr::timeout(30)
+        )
+
+        list(
+          status = httr::status_code(resp),
+          body = httr::content(resp, as = "text", encoding = "UTF-8")
+        )
+      },
+      error = function(e) {
+        list(status = NA_integer_, body = e$message)
+      }
+    )
+
+    if (!is.na(push_result$status) && push_result$status >= 200 && push_result$status < 300) {
+      cat(paste0(
+        "Forecast push succeeded with HTTP ", push_result$status, ".\n\n",
+        "Target: `", params$forecast_push_url, "`\n\n",
+        "Integrity: signed payload with SHA-256 digest."
+      ))
+    } else {
+      cat(paste0(
+        "Forecast push did not complete successfully.\n\n",
+        "Status: `", ifelse(is.na(push_result$status), "N/A", push_result$status), "`\n\n",
+        "Response: `", push_result$body, "`"
+      ))
+    }
+  }
+}
+```
