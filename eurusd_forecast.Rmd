@@ -12,8 +12,11 @@ params:
   dxy_symbol: "DX-Y.NYB"
   lookback_days: 730
   session_timezone: "UTC"
+  intraday_source: "auto"
   intraday_csv_path: !r NA_character_
-  use_intraday_session_data: false
+  kraken_pair: "EURUSD"
+  kraken_interval_minutes: 15
+  use_intraday_session_data: true
   monte_carlo_paths: 2000
   use_dxy_context: true
   push_forecast_api: true
@@ -158,6 +161,46 @@ normalize_intraday_columns <- function(df) {
   out |>
     dplyr::filter(!is.na(timestamp), !is.na(open), !is.na(high), !is.na(low), !is.na(close)) |>
     dplyr::arrange(timestamp)
+}
+
+download_kraken_intraday <- function(pair = params$kraken_pair, interval_minutes = params$kraken_interval_minutes) {
+  endpoint <- "https://api.kraken.com/0/public/OHLC"
+  response <- jsonlite::fromJSON(
+    paste0(endpoint, "?pair=", utils::URLencode(pair, reserved = TRUE), "&interval=", interval_minutes)
+  )
+
+  if (!is.null(response$error) && length(response$error) > 0) {
+    stop(paste("Kraken intraday request failed:", paste(response$error, collapse = "; ")))
+  }
+
+  result_names <- names(response$result)
+  pair_key <- result_names[result_names != "last"][1]
+  if (is.na(pair_key) || !nzchar(pair_key)) {
+    stop("Kraken intraday request returned no OHLC payload.")
+  }
+
+  raw <- response$result[[pair_key]]
+  raw_df <- as.data.frame(raw, stringsAsFactors = FALSE)
+  if (ncol(raw_df) < 7) {
+    stop("Kraken intraday payload did not contain the expected OHLC columns.")
+  }
+
+  out <- tibble::tibble(
+    timestamp = as.POSIXct(as.numeric(raw_df[[1]]), origin = "1970-01-01", tz = "UTC"),
+    open = safe_numeric(raw_df[[2]]),
+    high = safe_numeric(raw_df[[3]]),
+    low = safe_numeric(raw_df[[4]]),
+    close = safe_numeric(raw_df[[5]]),
+    volume = safe_numeric(raw_df[[7]])
+  ) |>
+    dplyr::filter(!is.na(timestamp), !is.na(open), !is.na(high), !is.na(low), !is.na(close)) |>
+    dplyr::arrange(timestamp)
+
+  if (nrow(out) == 0) {
+    stop("Kraken intraday request returned no usable rows.")
+  }
+
+  out
 }
 
 aggregate_ohlc <- function(df, period = c("weekly", "monthly")) {
@@ -642,8 +685,8 @@ build_forecast <- function(df, horizon_name, external_adjustment = 0, context_la
 
 session_windows <- tibble::tibble(
   session = c("Asian", "London", "New York"),
-  start_hour = c(0L, 7L, 15L),
-  end_hour = c(8L, 16L, 23L)
+  start_hour = c(21L, 7L, 12L),
+  end_hour = c(9L, 16L, 21L)
 )
 
 compute_vwap <- function(df) {
@@ -655,22 +698,55 @@ compute_vwap <- function(df) {
   cumsum(typical_price * df$volume) / cumsum(df$volume)
 }
 
+classify_session_regime <- function(prior_direction, prior_return, prior_rsi, current_rsi) {
+  dplyr::case_when(
+    !is.na(prior_direction) && prior_direction == "Bullish" &&
+      !is.na(prior_rsi) && prior_rsi >= 60 ~ "bullish_stretch",
+    !is.na(prior_direction) && prior_direction == "Bearish" &&
+      !is.na(prior_rsi) && prior_rsi <= 40 ~ "bearish_stretch",
+    !is.na(prior_direction) && prior_direction == "Bullish" &&
+      !is.na(prior_return) && prior_return > 0 ~ "bullish_continuation",
+    !is.na(prior_direction) && prior_direction == "Bearish" &&
+      !is.na(prior_return) && prior_return < 0 ~ "bearish_continuation",
+    !is.na(current_rsi) && current_rsi >= 60 ~ "bullish_bias",
+    !is.na(current_rsi) && current_rsi <= 40 ~ "bearish_bias",
+    TRUE ~ "balanced"
+  )
+}
+
 expand_intraday_sessions <- function(intraday_df) {
   base_df <- intraday_df |>
     dplyr::mutate(
       timestamp_utc = lubridate::with_tz(timestamp, tzone = "UTC"),
-      trade_date = as.Date(timestamp_utc),
+      base_trade_date = as.Date(timestamp_utc),
       hour_utc = lubridate::hour(timestamp_utc)
     )
 
   expanded <- lapply(seq_len(nrow(session_windows)), function(i) {
     win <- session_windows[i, ]
+    wraps_midnight <- win$start_hour[[1]] > win$end_hour[[1]]
+
     base_df |>
-      dplyr::filter(hour_utc >= win$start_hour[[1]], hour_utc < win$end_hour[[1]]) |>
+      dplyr::filter(
+        if (wraps_midnight) {
+          hour_utc >= win$start_hour[[1]] | hour_utc < win$end_hour[[1]]
+        } else {
+          hour_utc >= win$start_hour[[1]] & hour_utc < win$end_hour[[1]]
+        }
+      ) |>
       dplyr::mutate(
         session = win$session[[1]],
         session_start_utc = win$start_hour[[1]],
-        session_end_utc = win$end_hour[[1]]
+        session_end_utc = win$end_hour[[1]],
+        trade_date = if (wraps_midnight) {
+          dplyr::if_else(
+            hour_utc >= win$start_hour[[1]],
+            base_trade_date + 1,
+            base_trade_date
+          )
+        } else {
+          base_trade_date
+        }
       )
   })
 
@@ -692,6 +768,8 @@ build_session_forecast <- function(intraday_df) {
   session_summary <- enriched |>
     dplyr::group_by(trade_date, session) |>
     dplyr::summarise(
+      session_start_utc = dplyr::first(session_start_utc),
+      session_end_utc = dplyr::first(session_end_utc),
       open = dplyr::first(open),
       high = max(high, na.rm = TRUE),
       low = min(low, na.rm = TRUE),
@@ -709,20 +787,259 @@ build_session_forecast <- function(intraday_df) {
     ) |>
     dplyr::ungroup()
 
+  session_order <- c("Asian", "London", "New York")
+
+  session_summary <- session_summary |>
+    dplyr::mutate(session = factor(session, levels = session_order, ordered = TRUE)) |>
+    dplyr::arrange(trade_date, session)
+
+  build_transition_summary <- function(session_summary_tbl) {
+    ordered_tbl <- session_summary_tbl |>
+      dplyr::arrange(trade_date, session) |>
+      dplyr::mutate(
+        session = as.character(session),
+        session_direction = dplyr::case_when(
+          close > open ~ "Bullish",
+          close < open ~ "Bearish",
+          TRUE ~ "Neutral"
+        ),
+        session_return = close / open - 1
+      )
+
+    transitions <- dplyr::bind_rows(
+      ordered_tbl |>
+        dplyr::filter(session == "Asian") |>
+        dplyr::mutate(prior_trade_date = trade_date - 1) |>
+        dplyr::left_join(
+          ordered_tbl |>
+            dplyr::filter(session == "New York") |>
+            dplyr::select(
+              prior_trade_date = trade_date,
+              prior_session = session,
+              prior_open = open,
+              prior_close = close,
+              prior_high = high,
+              prior_low = low,
+              prior_direction = session_direction,
+              prior_return = session_return,
+              prior_rsi_5 = rsi_5
+            ),
+          by = "prior_trade_date"
+        ) |>
+        dplyr::select(-prior_trade_date),
+      ordered_tbl |>
+        dplyr::filter(session == "London") |>
+        dplyr::left_join(
+          ordered_tbl |>
+            dplyr::filter(session == "Asian") |>
+            dplyr::select(
+              trade_date,
+              prior_session = session,
+              prior_open = open,
+              prior_close = close,
+              prior_high = high,
+              prior_low = low,
+              prior_direction = session_direction,
+              prior_return = session_return,
+              prior_rsi_5 = rsi_5
+            ),
+          by = "trade_date"
+        ),
+      ordered_tbl |>
+        dplyr::filter(session == "New York") |>
+        dplyr::left_join(
+          ordered_tbl |>
+            dplyr::filter(session == "London") |>
+            dplyr::select(
+              trade_date,
+              prior_session = session,
+              prior_open = open,
+              prior_close = close,
+              prior_high = high,
+              prior_low = low,
+              prior_direction = session_direction,
+              prior_return = session_return,
+              prior_rsi_5 = rsi_5
+            ),
+          by = "trade_date"
+        )
+    ) |>
+      dplyr::filter(!is.na(prior_session)) |>
+      dplyr::mutate(
+        reached_prior_high = high >= prior_high,
+        reached_prior_low = low <= prior_low,
+        broke_prior_high = high > prior_high,
+        broke_prior_low = low < prior_low,
+        high_vs_prior_high_pips = (high - prior_high) / 0.0001,
+        low_vs_prior_low_pips = (low - prior_low) / 0.0001,
+        close_vs_prior_high_pips = (close - prior_high) / 0.0001,
+        close_vs_prior_low_pips = (close - prior_low) / 0.0001,
+        handoff_regime = classify_session_regime(prior_direction, prior_return, prior_rsi_5, rsi_5),
+        followed_prior_direction = dplyr::case_when(
+          prior_direction == "Bullish" & close > prior_close ~ TRUE,
+          prior_direction == "Bearish" & close < prior_close ~ TRUE,
+          prior_direction == "Neutral" ~ NA,
+          TRUE ~ FALSE
+        )
+      )
+
+    ny_dual <- ordered_tbl |>
+      dplyr::filter(session == "New York") |>
+      dplyr::left_join(
+        ordered_tbl |>
+          dplyr::filter(session == "Asian") |>
+          dplyr::select(
+            trade_date,
+            asian_high = high,
+            asian_low = low,
+            asian_direction = session_direction
+          ),
+        by = "trade_date"
+      ) |>
+      dplyr::left_join(
+        ordered_tbl |>
+          dplyr::filter(session == "London") |>
+          dplyr::select(
+            trade_date,
+            london_high = high,
+            london_low = low,
+            london_direction = session_direction
+          ),
+        by = "trade_date"
+      ) |>
+      dplyr::mutate(
+        reached_asian_high = high >= asian_high,
+        reached_asian_low = low <= asian_low,
+        reached_london_high = high >= london_high,
+        reached_london_low = low <= london_low,
+        broke_asian_high = high > asian_high,
+        broke_asian_low = low < asian_low,
+        broke_london_high = high > london_high,
+        broke_london_low = low < london_low
+      )
+
+    list(transitions = transitions, ny_dual = ny_dual)
+  }
+
+  transition_outputs <- build_transition_summary(session_summary)
+  transition_profile <- if (!is.null(transition_outputs$transitions) && nrow(transition_outputs$transitions) > 0) {
+    transition_outputs$transitions |>
+      dplyr::group_by(session) |>
+      dplyr::summarise(
+        follow_rate = mean(followed_prior_direction, na.rm = TRUE),
+        break_high_rate = mean(broke_prior_high, na.rm = TRUE),
+        break_low_rate = mean(broke_prior_low, na.rm = TRUE),
+        avg_high_break_pips = mean(pmax(high_vs_prior_high_pips, 0), na.rm = TRUE),
+        avg_low_break_pips = mean(pmax(-low_vs_prior_low_pips, 0), na.rm = TRUE),
+        .groups = "drop"
+      )
+  } else {
+    tibble::tibble(
+      session = character(),
+      follow_rate = numeric(),
+      break_high_rate = numeric(),
+      break_low_rate = numeric(),
+      avg_high_break_pips = numeric(),
+      avg_low_break_pips = numeric()
+    )
+  }
+
+  regime_transition_profile <- if (!is.null(transition_outputs$transitions) && nrow(transition_outputs$transitions) > 0) {
+    transition_outputs$transitions |>
+      dplyr::group_by(session, handoff_regime) |>
+      dplyr::summarise(
+        observations = dplyr::n(),
+        follow_rate = mean(followed_prior_direction, na.rm = TRUE),
+        reached_prior_high = mean(reached_prior_high, na.rm = TRUE),
+        reached_prior_low = mean(reached_prior_low, na.rm = TRUE),
+        broke_prior_high = mean(broke_prior_high, na.rm = TRUE),
+        broke_prior_low = mean(broke_prior_low, na.rm = TRUE),
+        avg_high_vs_prior_high_pips = mean(high_vs_prior_high_pips, na.rm = TRUE),
+        avg_low_vs_prior_low_pips = mean(low_vs_prior_low_pips, na.rm = TRUE),
+        .groups = "drop"
+      )
+  } else {
+    tibble::tibble(
+      session = character(),
+      handoff_regime = character(),
+      observations = integer(),
+      follow_rate = numeric(),
+      reached_prior_high = numeric(),
+      reached_prior_low = numeric(),
+      broke_prior_high = numeric(),
+      broke_prior_low = numeric(),
+      avg_high_vs_prior_high_pips = numeric(),
+      avg_low_vs_prior_low_pips = numeric()
+    )
+  }
+
+  latest_transition_context <- if (!is.null(transition_outputs$transitions) && nrow(transition_outputs$transitions) > 0) {
+    transition_outputs$transitions |>
+      dplyr::group_by(session) |>
+      dplyr::slice_tail(n = 1) |>
+      dplyr::ungroup() |>
+      dplyr::select(trade_date, session, prior_session, prior_direction, prior_return, prior_rsi_5)
+  } else {
+    tibble::tibble(
+      trade_date = as.Date(character()),
+      session = character(),
+      prior_session = character(),
+      prior_direction = character(),
+      prior_return = numeric(),
+      prior_rsi_5 = numeric()
+    )
+  }
+
   latest_by_session <- session_summary |>
     dplyr::group_by(session) |>
     dplyr::slice_tail(n = 1) |>
     dplyr::ungroup() |>
+    dplyr::left_join(latest_transition_context, by = c("trade_date", "session")) |>
+    dplyr::left_join(transition_profile, by = "session") |>
+    dplyr::mutate(
+      handoff_regime = classify_session_regime(prior_direction, prior_return, prior_rsi_5, rsi_5)
+    ) |>
+    dplyr::left_join(
+      regime_transition_profile |>
+        dplyr::rename(
+          regime_follow_rate = follow_rate,
+          regime_reached_prior_high = reached_prior_high,
+          regime_reached_prior_low = reached_prior_low,
+          regime_broke_prior_high = broke_prior_high,
+          regime_broke_prior_low = broke_prior_low,
+          regime_avg_high_vs_prior_high_pips = avg_high_vs_prior_high_pips,
+          regime_avg_low_vs_prior_low_pips = avg_low_vs_prior_low_pips
+        ),
+      by = c("session", "handoff_regime")
+    ) |>
     dplyr::mutate(
       avg_return = dplyr::coalesce(return_1, 0),
-      projected_move = dplyr::coalesce(avg_return, 0) * close,
-      projected_low = close - dplyr::coalesce(range_avg, session_range, 0.0015) * 0.55,
-      projected_high = close + dplyr::coalesce(range_avg, session_range, 0.0015) * 0.55,
-      bias = vapply(avg_return, classify_bias, character(1), threshold = 0.0008),
-      session_window = paste0(session_start_utc, ":00-", session_end_utc, ":00 UTC")
+      handoff_adjustment = dplyr::case_when(
+        prior_direction == "Bullish" ~ abs(dplyr::coalesce(prior_return, 0)) * dplyr::coalesce(regime_follow_rate, follow_rate, 0),
+        prior_direction == "Bearish" ~ -abs(dplyr::coalesce(prior_return, 0)) * dplyr::coalesce(regime_follow_rate, follow_rate, 0),
+        TRUE ~ 0
+      ),
+      projected_move = (avg_return + handoff_adjustment) * close,
+      projected_low = close - dplyr::coalesce(range_avg, session_range, 0.0015) * 0.55 -
+        dplyr::coalesce(regime_avg_low_vs_prior_low_pips, avg_low_break_pips, 0) * -0.0001 * dplyr::coalesce(regime_broke_prior_low, break_low_rate, 0) * 0.35,
+      projected_high = close + dplyr::coalesce(range_avg, session_range, 0.0015) * 0.55 +
+        dplyr::coalesce(regime_avg_high_vs_prior_high_pips, avg_high_break_pips, 0) * 0.0001 * dplyr::coalesce(regime_broke_prior_high, break_high_rate, 0) * 0.35,
+      bias = vapply(avg_return + handoff_adjustment, classify_bias, character(1), threshold = 0.0008),
+      session_window = paste0(session_start_utc, ":00-", session_end_utc, ":00 UTC"),
+      transition_note = dplyr::case_when(
+        !is.na(prior_session) ~ paste0("Context from prior ", prior_session, " session (", prior_direction, ", ", handoff_regime, ")."),
+        TRUE ~ "No prior-session handoff context available."
+      )
     )
 
-  list(summary = latest_by_session, enriched = enriched)
+  list(
+    summary = latest_by_session,
+    enriched = enriched,
+    detail = session_summary,
+    transitions = transition_outputs$transitions,
+    regime_transition_profile = regime_transition_profile,
+    ny_dual = transition_outputs$ny_dual
+  )
 }
 
 is_month_end_trading_day <- function(dates, trailing_days = 2) {
@@ -814,29 +1131,53 @@ dxy_weekly_df <- aggregate_ohlc(dxy_daily_df, "weekly") |>
 dxy_monthly_df <- aggregate_ohlc(dxy_daily_df, "monthly") |>
   dplyr::filter(!is.na(close))
 
-intraday_available <- isTRUE(params$use_intraday_session_data) &&
-  !is.na(params$intraday_csv_path) &&
-  file.exists(params$intraday_csv_path)
-
 intraday_df <- NULL
 intraday_note <- NULL
+intraday_source_used <- "disabled"
+intraday_csv_available <- !is.na(params$intraday_csv_path) && file.exists(params$intraday_csv_path)
 
-if (intraday_available) {
-  intraday_df <- tryCatch(
-    {
-      raw_intraday <- readr::read_csv(params$intraday_csv_path, show_col_types = FALSE)
-      normalize_intraday_columns(raw_intraday)
-    },
-    error = function(e) {
-      intraday_note <<- paste("Intraday CSV could not be used:", e$message)
-      NULL
-    }
-  )
+if (isTRUE(params$use_intraday_session_data)) {
+  requested_intraday_source <- tolower(params$intraday_source)
+  if (!requested_intraday_source %in% c("auto", "csv", "kraken")) {
+    requested_intraday_source <- "auto"
+  }
+
+  if (requested_intraday_source %in% c("auto", "csv") && intraday_csv_available) {
+    intraday_df <- tryCatch(
+      {
+        raw_intraday <- readr::read_csv(params$intraday_csv_path, show_col_types = FALSE)
+        intraday_source_used <<- "csv"
+        normalize_intraday_columns(raw_intraday)
+      },
+      error = function(e) {
+        intraday_note <<- paste("Intraday CSV could not be used:", e$message)
+        NULL
+      }
+    )
+  }
+
+  if (is.null(intraday_df) && requested_intraday_source %in% c("auto", "kraken")) {
+    intraday_df <- tryCatch(
+      {
+        intraday_source_used <<- "kraken"
+        download_kraken_intraday(pair = params$kraken_pair, interval_minutes = params$kraken_interval_minutes)
+      },
+      error = function(e) {
+        intraday_note <<- paste("Kraken intraday feed could not be used:", e$message)
+        NULL
+      }
+    )
+  }
+
+  if (is.null(intraday_df)) {
+    intraday_source_used <- "unavailable"
+    intraday_note <- paste(
+      "Session forecasts could not be built from either the configured CSV input or the Kraken fallback feed.",
+      intraday_note
+    )
+  }
 } else {
-  intraday_note <- paste(
-    "Session forecasts are disabled because no valid intraday CSV was provided.",
-    "Set `use_intraday_session_data: true` and pass an `intraday_csv_path` to enable them."
-  )
+  intraday_note <- "Session forecasts are disabled because `use_intraday_session_data` is set to false."
 }
 ```
 
@@ -1556,10 +1897,11 @@ if (is.null(session_outputs$summary) || nrow(session_outputs$summary) == 0) {
   cat(paste0(
     intraday_note,
     "\n\n",
-    "To enable session analysis, provide an intraday CSV exported from MT4/MT5, your broker, or another source with timestamp, open, high, low, close, and optional volume/tick volume columns."
+    "Session analysis now prefers a provided intraday CSV when available and otherwise falls back to the configured public Kraken OHLC feed.",
+    " You can still override that by setting `intraday_source: \"csv\"` or `intraday_source: \"kraken\"`."
   ))
 } else {
-  cat("Session forecasts are based on the most recent available intraday history grouped into overlapping fixed UTC trading windows: Asian 00:00-08:00, London 07:00-16:00, and New York 15:00-23:00.\n\n")
+  cat("Session forecasts are based on the most recent available intraday history grouped into three fixed UTC trading windows: Asian 21:00-09:00, London 07:00-16:00, and New York 12:00-21:00.\n\n")
 }
 ```
 
@@ -1571,6 +1913,7 @@ if (!is.null(session_outputs$summary) && nrow(session_outputs$summary) > 0) {
       `UTC Window` = session_window,
       `Last Session Date` = as.character(trade_date),
       Bias = bias,
+      `Prior Session Context` = transition_note,
       `Last Close` = fmt_price(close),
       `Projected Low` = fmt_price(projected_low),
       `Projected High` = fmt_price(projected_high),
@@ -1582,6 +1925,98 @@ if (!is.null(session_outputs$summary) && nrow(session_outputs$summary) > 0) {
   knitr::kable(
     session_table,
     caption = "Asian, London, and New York session outlooks."
+  )
+}
+```
+
+## Session Transition Context
+
+```{r session-transition-summary, results='asis'}
+if (is.null(session_outputs$transitions) || nrow(session_outputs$transitions) == 0) {
+  cat("Session transition analysis is not available because the intraday history was not deep enough to compare session handoffs.")
+} else {
+  transition_stats <- session_outputs$transitions |>
+    dplyr::group_by(session, prior_session) |>
+    dplyr::summarise(
+      observations = dplyr::n(),
+      pct_reached_prior_high = mean(reached_prior_high, na.rm = TRUE),
+      pct_reached_prior_low = mean(reached_prior_low, na.rm = TRUE),
+      pct_broke_prior_high = mean(broke_prior_high, na.rm = TRUE),
+      pct_broke_prior_low = mean(broke_prior_low, na.rm = TRUE),
+      pct_followed_prior_direction = mean(followed_prior_direction, na.rm = TRUE),
+      avg_high_vs_prior_high_pips = mean(high_vs_prior_high_pips, na.rm = TRUE),
+      avg_low_vs_prior_low_pips = mean(low_vs_prior_low_pips, na.rm = TRUE),
+      .groups = "drop"
+    )
+
+  cat("This section measures how each session behaves relative to the prior session's direction and extremes, so the report can see whether momentum tends to continue, mean-revert, or sweep liquidity across the handoff.\n\n")
+}
+```
+
+```{r session-transition-table}
+if (!is.null(session_outputs$transitions) && nrow(session_outputs$transitions) > 0) {
+  transition_table <- transition_stats |>
+    dplyr::transmute(
+      Session = session,
+      `Compared To` = prior_session,
+      Observations = observations,
+      `Reached Prior High` = fmt_pct(pct_reached_prior_high),
+      `Reached Prior Low` = fmt_pct(pct_reached_prior_low),
+      `Broke Prior High` = fmt_pct(pct_broke_prior_high),
+      `Broke Prior Low` = fmt_pct(pct_broke_prior_low),
+      `Followed Prior Direction` = fmt_pct(pct_followed_prior_direction),
+      `Avg High vs Prior High (pips)` = formatC(avg_high_vs_prior_high_pips, format = "f", digits = 1),
+      `Avg Low vs Prior Low (pips)` = formatC(avg_low_vs_prior_low_pips, format = "f", digits = 1)
+    )
+
+  knitr::kable(
+    transition_table,
+    caption = "How London and New York interact with the prior session's highs, lows, and directional tone."
+  )
+}
+```
+
+```{r session-transition-regime-table}
+if (!is.null(session_outputs$regime_transition_profile) && nrow(session_outputs$regime_transition_profile) > 0) {
+  regime_transition_table <- session_outputs$regime_transition_profile |>
+    dplyr::transmute(
+      Session = session,
+      Regime = handoff_regime,
+      Observations = observations,
+      `Follow Rate` = fmt_pct(follow_rate),
+      `Reached Prior High` = fmt_pct(reached_prior_high),
+      `Reached Prior Low` = fmt_pct(reached_prior_low),
+      `Broke Prior High` = fmt_pct(broke_prior_high),
+      `Broke Prior Low` = fmt_pct(broke_prior_low),
+      `Avg High vs Prior High (pips)` = formatC(avg_high_vs_prior_high_pips, format = "f", digits = 1),
+      `Avg Low vs Prior Low (pips)` = formatC(avg_low_vs_prior_low_pips, format = "f", digits = 1)
+    )
+
+  knitr::kable(
+    regime_transition_table,
+    caption = "Regime-aware session handoffs grouped by prior-session direction and stretch conditions."
+  )
+}
+```
+
+```{r new-york-dual-context}
+if (!is.null(session_outputs$ny_dual) && nrow(session_outputs$ny_dual) > 0) {
+  ny_dual_table <- session_outputs$ny_dual |>
+    dplyr::summarise(
+      Observations = dplyr::n(),
+      `Reached Asian High` = fmt_pct(mean(reached_asian_high, na.rm = TRUE)),
+      `Reached Asian Low` = fmt_pct(mean(reached_asian_low, na.rm = TRUE)),
+      `Reached London High` = fmt_pct(mean(reached_london_high, na.rm = TRUE)),
+      `Reached London Low` = fmt_pct(mean(reached_london_low, na.rm = TRUE)),
+      `Broke Asian High` = fmt_pct(mean(broke_asian_high, na.rm = TRUE)),
+      `Broke Asian Low` = fmt_pct(mean(broke_asian_low, na.rm = TRUE)),
+      `Broke London High` = fmt_pct(mean(broke_london_high, na.rm = TRUE)),
+      `Broke London Low` = fmt_pct(mean(broke_london_low, na.rm = TRUE))
+    )
+
+  knitr::kable(
+    ny_dual_table,
+    caption = "How New York interacts with both Asian and London session extremes."
   )
 }
 ```
@@ -1667,7 +2102,8 @@ cat(paste0(
   "- The bootstrap Monte Carlo section resamples observed historical daily returns rather than assuming a normal distribution.\n",
   "- The regime-aware Monte Carlo section conditions its simulations on the active trend and RSI regime.\n",
   "- FX volume is not guaranteed in Yahoo data, so volume-sensitive analytics are only shown when the intraday source provides a usable field.\n",
-  "- Session windows use fixed UTC definitions by default and allow overlap: Asian 00:00-08:00, London 07:00-16:00, New York 15:00-23:00.\n",
+  "- Session windows use fixed UTC definitions by default and allow overlap: Asian 21:00-09:00, London 07:00-16:00, New York 12:00-21:00.\n",
+  "- Intraday source selection is `", params$intraday_source, "` and the source used in this run was `", intraday_source_used, "`.\n",
   "- Calendar-flow variants summarise start-of-week, Friday, week-end, and month-end behaviour from the daily history.\n",
   "- Intraday session mode is currently ",
   ifelse(!is.null(session_outputs$summary) && nrow(session_outputs$summary) > 0, "enabled", "disabled"),
@@ -1709,6 +2145,9 @@ session_payload <- if (!is.null(session_outputs$summary) && nrow(session_outputs
       session_window = session_window,
       trade_date = as.character(trade_date),
       bias = bias,
+      prior_session = prior_session,
+      prior_direction = prior_direction,
+      transition_note = transition_note,
       last_close = fmt_price(close),
       projected_low = fmt_price(projected_low),
       projected_high = fmt_price(projected_high),
@@ -1744,6 +2183,72 @@ calendar_variant_payload <- if (!is.null(calendar_variant_outputs) && nrow(calen
   list()
 }
 
+session_transition_payload <- if (!is.null(session_outputs$transitions) && nrow(session_outputs$transitions) > 0) {
+  transition_df <- session_outputs$transitions |>
+    dplyr::transmute(
+      trade_date = as.character(trade_date),
+      session = session,
+      prior_session = prior_session,
+      session_direction = session_direction,
+      prior_direction = prior_direction,
+      session_return = fmt_pct(session_return),
+      prior_return = fmt_pct(prior_return),
+      reached_prior_high = reached_prior_high,
+      reached_prior_low = reached_prior_low,
+      broke_prior_high = broke_prior_high,
+      broke_prior_low = broke_prior_low,
+      high_vs_prior_high_pips = formatC(high_vs_prior_high_pips, format = "f", digits = 1),
+      low_vs_prior_low_pips = formatC(low_vs_prior_low_pips, format = "f", digits = 1),
+      close_vs_prior_high_pips = formatC(close_vs_prior_high_pips, format = "f", digits = 1),
+      close_vs_prior_low_pips = formatC(close_vs_prior_low_pips, format = "f", digits = 1),
+      followed_prior_direction = ifelse(is.na(followed_prior_direction), "N/A", ifelse(followed_prior_direction, "Yes", "No"))
+    ) |>
+    tibble::as_tibble()
+  lapply(seq_len(nrow(transition_df)), function(i) as.list(transition_df[i, ]))
+} else {
+  list()
+}
+
+session_transition_summary_payload <- if (!is.null(session_outputs$transitions) && nrow(session_outputs$transitions) > 0) {
+  transition_summary_df <- session_outputs$transitions |>
+    dplyr::group_by(session, prior_session) |>
+    dplyr::summarise(
+      observations = dplyr::n(),
+      reached_prior_high = fmt_pct(mean(reached_prior_high, na.rm = TRUE)),
+      reached_prior_low = fmt_pct(mean(reached_prior_low, na.rm = TRUE)),
+      broke_prior_high = fmt_pct(mean(broke_prior_high, na.rm = TRUE)),
+      broke_prior_low = fmt_pct(mean(broke_prior_low, na.rm = TRUE)),
+      followed_prior_direction = fmt_pct(mean(followed_prior_direction, na.rm = TRUE)),
+      avg_high_vs_prior_high_pips = formatC(mean(high_vs_prior_high_pips, na.rm = TRUE), format = "f", digits = 1),
+      avg_low_vs_prior_low_pips = formatC(mean(low_vs_prior_low_pips, na.rm = TRUE), format = "f", digits = 1),
+      .groups = "drop"
+    ) |>
+    tibble::as_tibble()
+  lapply(seq_len(nrow(transition_summary_df)), function(i) as.list(transition_summary_df[i, ]))
+} else {
+  list()
+}
+
+session_transition_regime_payload <- if (!is.null(session_outputs$regime_transition_profile) && nrow(session_outputs$regime_transition_profile) > 0) {
+  regime_df <- session_outputs$regime_transition_profile |>
+    dplyr::transmute(
+      session = session,
+      regime = handoff_regime,
+      observations = observations,
+      follow_rate = fmt_pct(follow_rate),
+      reached_prior_high = fmt_pct(reached_prior_high),
+      reached_prior_low = fmt_pct(reached_prior_low),
+      broke_prior_high = fmt_pct(broke_prior_high),
+      broke_prior_low = fmt_pct(broke_prior_low),
+      avg_high_vs_prior_high_pips = formatC(avg_high_vs_prior_high_pips, format = "f", digits = 1),
+      avg_low_vs_prior_low_pips = formatC(avg_low_vs_prior_low_pips, format = "f", digits = 1)
+    ) |>
+    tibble::as_tibble()
+  lapply(seq_len(nrow(regime_df)), function(i) as.list(regime_df[i, ]))
+} else {
+  list()
+}
+
 simulation_df <- tibble::as_tibble(mc_all_models_comparison)
 simulation_payload <- lapply(seq_len(nrow(simulation_df)), function(i) {
   row <- as.list(simulation_df[i, ])
@@ -1755,6 +2260,7 @@ summary_text <- paste(
   paste0("Daily bias: ", daily_forecast$bias[[1]], " with range ", fmt_price(daily_forecast$projected_low[[1]]), " to ", fmt_price(daily_forecast$projected_high[[1]])),
   paste0("Weekly bias: ", weekly_forecast$bias[[1]], " with target close ", fmt_price(weekly_forecast$forecast_close[[1]])),
   paste0("Monthly bias: ", monthly_forecast$bias[[1]], " with structural range ", fmt_price(monthly_forecast$projected_low[[1]]), " to ", fmt_price(monthly_forecast$projected_high[[1]])),
+  paste0("Intraday source used: ", intraday_source_used),
   if (!is.null(session_outputs$summary) && nrow(session_outputs$summary) > 0) {
     paste0("Sessions active: ", paste(session_outputs$summary$session, collapse = ", "))
   } else {
@@ -1764,6 +2270,11 @@ summary_text <- paste(
     paste0("Calendar flow tracked: ", paste(calendar_variant_outputs$variant, collapse = ", "))
   } else {
     "Calendar-flow variants unavailable."
+  },
+  if (!is.null(session_outputs$transitions) && nrow(session_outputs$transitions) > 0) {
+    "Session handoff analysis active."
+  } else {
+    "Session handoff analysis unavailable."
   },
   sep = " | "
 )
@@ -1803,6 +2314,13 @@ forecast_push_payload <- list(
   source = "r_markdown",
   summary_text = summary_text,
   forecast_mode = if (isTRUE(params$use_dxy_context)) "dxy_adjusted" else "price_only",
+  intraday_source_requested = params$intraday_source,
+  intraday_source_used = intraday_source_used,
+  intraday_source_detail = list(
+    csv_path = ifelse(is.na(params$intraday_csv_path), NA_character_, params$intraday_csv_path),
+    kraken_pair = params$kraken_pair,
+    kraken_interval_minutes = params$kraken_interval_minutes
+  ),
   horizon_summaries = horizon_payload,
   horizon_comparison = lapply(seq_len(nrow(tibble::as_tibble(dxy_comparison_table))), function(i) as.list(tibble::as_tibble(dxy_comparison_table)[i, ])),
   dxy_context = dxy_payload,
@@ -1814,6 +2332,9 @@ forecast_push_payload <- list(
     )
   }),
   session_forecasts = session_payload,
+  session_transitions = session_transition_payload,
+  session_transition_summary = session_transition_summary_payload,
+  session_transition_regimes = session_transition_regime_payload,
   calendar_variants = calendar_variant_payload,
   simulation_models = simulation_payload,
   report_artifacts = list(
