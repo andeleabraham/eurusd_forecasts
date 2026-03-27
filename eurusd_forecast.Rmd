@@ -700,16 +700,16 @@ compute_vwap <- function(df) {
 
 classify_session_regime <- function(prior_direction, prior_return, prior_rsi, current_rsi) {
   dplyr::case_when(
-    !is.na(prior_direction) && prior_direction == "Bullish" &&
-      !is.na(prior_rsi) && prior_rsi >= 60 ~ "bullish_stretch",
-    !is.na(prior_direction) && prior_direction == "Bearish" &&
-      !is.na(prior_rsi) && prior_rsi <= 40 ~ "bearish_stretch",
-    !is.na(prior_direction) && prior_direction == "Bullish" &&
-      !is.na(prior_return) && prior_return > 0 ~ "bullish_continuation",
-    !is.na(prior_direction) && prior_direction == "Bearish" &&
-      !is.na(prior_return) && prior_return < 0 ~ "bearish_continuation",
-    !is.na(current_rsi) && current_rsi >= 60 ~ "bullish_bias",
-    !is.na(current_rsi) && current_rsi <= 40 ~ "bearish_bias",
+    !is.na(prior_direction) & prior_direction == "Bullish" &
+      !is.na(prior_rsi) & prior_rsi >= 60 ~ "bullish_stretch",
+    !is.na(prior_direction) & prior_direction == "Bearish" &
+      !is.na(prior_rsi) & prior_rsi <= 40 ~ "bearish_stretch",
+    !is.na(prior_direction) & prior_direction == "Bullish" &
+      !is.na(prior_return) & prior_return > 0 ~ "bullish_continuation",
+    !is.na(prior_direction) & prior_direction == "Bearish" &
+      !is.na(prior_return) & prior_return < 0 ~ "bearish_continuation",
+    !is.na(current_rsi) & current_rsi >= 60 ~ "bullish_bias",
+    !is.na(current_rsi) & current_rsi <= 40 ~ "bearish_bias",
     TRUE ~ "balanced"
   )
 }
